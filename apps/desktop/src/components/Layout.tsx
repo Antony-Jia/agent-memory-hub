@@ -1,16 +1,12 @@
 import { useEffect, useState, type ReactNode } from 'react'
 
-const nav = [
-  { id: 'Dashboard', label: 'Dashboard', caption: '今日概览' },
-  { id: 'History', label: 'History', caption: '统一历史' },
-  { id: 'Tasks', label: 'Tasks', caption: '任务管理' },
-  { id: 'Memories', label: 'Memories', caption: '记忆复核' },
-  { id: 'Canvas', label: 'Canvas', caption: '交接画布' },
-  { id: 'Handoffs', label: 'Handoffs', caption: '上下文交接' },
-  { id: 'Reports', label: 'Reports', caption: '统计报告' },
-  { id: 'Sources', label: 'Sources', caption: '数据源' },
-  { id: 'Settings', label: 'Settings', caption: '设置' },
-]
+import { Icon, type IconName } from './Icon'
+
+const groups = [
+  { title: '工作区', items: [['Dashboard', '工作概览'], ['History', '会话历史'], ['Tasks', '任务管理'], ['Memories', '记忆复核']] },
+  { title: '上下文', items: [['Canvas', '交接画布'], ['Handoffs', '交接记录']] },
+  { title: '管理', items: [['Reports', '使用报告'], ['Sources', '数据源'], ['Settings', '设置']] },
+] as const
 
 type ThemeMode = 'dark' | 'light'
 
@@ -29,35 +25,35 @@ export function Layout({ page, onNavigate, canvasDirty, children }: { page: stri
     <div className="shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">AM</div>
-          <div className="brand-copy">
-            <strong>Agent Memory Hub</strong>
-            <span>local-first context</span>
-          </div>
+          <div className="brand-mark"><Icon name="Memories" size={23} /></div>
+          <strong>Agent Memory Hub</strong>
         </div>
-        <nav className="nav-list">
-          {nav.map((item) => (
-            <button key={item.id} className={page === item.id ? 'nav active' : 'nav'} onClick={() => onNavigate(item.id)}>
-              <span className="nav-dot" />
-              <span className="nav-copy">
-                <strong>{item.label}</strong>
-                <small>{`${item.caption}${item.id === 'Canvas' && canvasDirty ? ' · 未保存' : ''}`}</small>
-              </span>
-            </button>
+        <nav aria-label="主导航">
+          {groups.map(({ title, items }) => (
+            <div className="nav-list" key={title}>
+              <small>{title}</small>
+              {items.map(([id, label]) => (
+                <button key={id} className="nav" title={label} aria-label={label}
+                  aria-current={page === id ? 'page' : undefined} onClick={() => onNavigate(id)}>
+                  <Icon name={id} /><span>{label}</span>
+                  {id === 'Canvas' && canvasDirty && <i title="未保存" aria-label="未保存" />}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
         <div className="sidebar-bottom">
-          <button className="theme-toggle" type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
-            <span className="theme-swatch" />
-            {theme === 'dark' ? '白色主题' : '深色主题'}
-          </button>
-          <div className="sidebar-footer">
-            <span className="privacy-dot" />
-            本地存储 · 脱敏入库
+          <div className="sidebar-footer"><Icon name="shield" size={15} />本地存储 · 脱敏入库</div>
+          <div className="themes" role="group" aria-label="外观">
+            {(['light', 'dark'] as const).map(mode => (
+              <button key={mode} aria-pressed={theme === mode} aria-label={mode === 'light' ? '浅色' : '深色'} onClick={() => setTheme(mode)}>
+                <Icon name={mode === 'light' ? 'sun' : 'moon'} size={16} /><span>{mode === 'light' ? '浅色' : '深色'}</span>
+              </button>
+            ))}
           </div>
         </div>
       </aside>
-      <main className="content">{children}</main>
+      <main key={page} className="content">{children}</main>
     </div>
   )
 }
@@ -75,15 +71,16 @@ export function PageHeader({ title, subtitle, eyebrow, actions }: { title: strin
   )
 }
 
-export function StatCard({ label, value }: { label: string; value: string | number }) {
+export function StatCard({ label, value, icon }: { label: string; value: string | number; icon?: IconName }) {
   return (
     <section className="card stat">
       <div className="stat-label">{label}</div>
       <strong>{value}</strong>
+      {icon && <div className="stat-icon"><Icon name={icon} size={21} /></div>}
     </section>
   )
 }
 
 export function EmptyState({ text }: { text: string }) {
-  return <div className="empty">{text}</div>
+  return <div className="empty"><Icon name="inbox" size={24} />{text}</div>
 }

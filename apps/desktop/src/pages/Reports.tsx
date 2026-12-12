@@ -23,11 +23,11 @@ export function Reports() {
         subtitle="按天、周和渠道查看 Agent 使用量、任务进展与 token 消耗。"
       />
       <div className="grid cards stats-grid-five">
-        <StatCard label="今日 Sessions" value={formatNumber(daily?.session_count)} />
+        <StatCard label="今日会话" value={formatNumber(daily?.session_count)} />
         <StatCard label="完成任务" value={formatNumber(daily?.completed_tasks)} />
         <StatCard label="进行中任务" value={formatNumber(daily?.pending_tasks)} />
-        <StatCard label="Total Tokens" value={formatNumber(usage?.totals?.total_tokens)} />
-        <StatCard label="7 日 Sessions" value={formatNumber(weekly?.session_count)} />
+        <StatCard label="总 Token 数" value={formatNumber(usage?.totals?.total_tokens)} />
+        <StatCard label="7 日会话" value={formatNumber(weekly?.session_count)} />
       </div>
       <div className="reports-grid">
         <section className="card section-card">
@@ -38,7 +38,7 @@ export function Reports() {
             {Object.entries(weekly?.sessions_by_provider ?? {}).map(([provider, count]) => (
               <div className={`row provider-row ${providerClass(provider, 'provider-row')}`} key={provider}>
                 <ProviderBadge value={provider} />
-                <div className="row-main"><strong>{provider}</strong><span className="row-subtitle">sessions by provider</span></div>
+                <div className="row-main"><strong>{provider}</strong><span className="row-subtitle">会话数</span></div>
                 <span className="row-meta">{formatNumber(Number(count))} 次</span>
               </div>
             ))}

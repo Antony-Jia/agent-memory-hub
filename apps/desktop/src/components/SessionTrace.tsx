@@ -586,12 +586,12 @@ export function SessionTrace({ session, events, usage, highlightEventIds, taskId
       </div>
 
       <div className="trace-metrics">
-        <Metric label="Spans" value={spans.length} />
-        <Metric label="Tools" value={toolCount} />
-        <Metric label="Files" value={fileCount} />
-        <Metric label="Errors" value={errorCount} />
+        <Metric label="执行片段" value={spans.length} />
+        <Metric label="工具" value={toolCount} />
+        <Metric label="文件" value={fileCount} />
+        <Metric label="错误" value={errorCount} />
         <Metric label="Tokens" value={formatNumber(usage?.total_tokens)} />
-        <Metric label="Duration" value={formatDuration(range.duration)} />
+        <Metric label="耗时" value={formatDuration(range.duration)} />
       </div>
 
       <div className="trace-meta-row">
@@ -608,14 +608,14 @@ export function SessionTrace({ session, events, usage, highlightEventIds, taskId
             </button>
           ))}
         </div>
-        <input placeholder="在当前 Session 内搜索 span、工具或内容" value={query} onChange={(event) => { setQuery(event.target.value); setLimit(200) }} />
+        <input placeholder="搜索当前会话的片段、工具或内容" value={query} onChange={(event) => { setQuery(event.target.value); setLimit(200) }} />
         <label className="compact-toggle"><input type="checkbox" checked={compactTimeline} onChange={(event) => setCompactTimeline(event.target.checked)} />压缩空闲</label>
       </div>
 
       <div className="trace-header-row">
-        <span>Span</span>
-        <span>Timeline</span>
-        <span>Duration</span>
+        <span>执行片段</span>
+        <span>时间线</span>
+        <span>耗时</span>
       </div>
       <div className="trace-list">
         {visible.map((span) => <SpanRow key={span.key} span={span} scale={timelineScale} highlightIds={highlightIds} taskId={taskId || session?.task_ids?.[0]} />)}

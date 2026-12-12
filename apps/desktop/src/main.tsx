@@ -7,7 +7,7 @@ import './styles.css'
 async function bootstrap() {
   const root = ReactDOM.createRoot(document.getElementById('root')!)
   root.render(
-    <main style={{ display: 'grid', minHeight: '100vh', placeItems: 'center', color: '#64748b' }}>
+    <main style={{ display: 'grid', minHeight: '100vh', placeItems: 'center', color: 'var(--muted)' }}>
       正在启动本地 Agent Memory Hub 服务…
     </main>
   )

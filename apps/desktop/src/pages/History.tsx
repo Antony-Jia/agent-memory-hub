@@ -104,8 +104,8 @@ export function History() {
     <div>
       <PageHeader
         eyebrow="Timeline"
-        title="统一历史记录"
-        subtitle="跨 Pi、Codex、Antigravity 检索和检查 Agent 执行轨迹，右侧以结构化 span 时间线展示。"
+        title="会话历史"
+        subtitle="检索各个 Agent 的会话，查看执行时间线和事件详情。"
       />
       <div className="card filter-panel">
         <select value={provider} onChange={(event) => setProvider(event.target.value)}>

@@ -35,7 +35,7 @@ export function Sources() {
       <PageHeader
         eyebrow="Connectors"
         title="数据源"
-        subtitle="管理本机 Agent 会话采集源。不同渠道使用不同颜色标识，便于快速分辨 Pi、Codex 和 Antigravity。"
+        subtitle="检测本机的 Agent，管理会话采集和同步。"
         actions={<><button className="secondary" onClick={discover}>检测 Agent</button><button onClick={syncAll}>同步全部</button></>}
       />
       {message && <div className="toolbar"><span className="badge">{message}</span></div>}
