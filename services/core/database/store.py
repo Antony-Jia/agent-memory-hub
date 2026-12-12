@@ -9,9 +9,10 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from importlib import resources
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from packages.contracts.events import AgentEvent, stable_payload_hash, text_from_payload, utcnow
 from packages.contracts.handoffs import HandoffRecord
@@ -165,6 +166,19 @@ class SQLiteStore:
                     raise
                 time.sleep(0.05)
 
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """Join the caller's transaction when one is already open.
+
+        ``with self.conn`` would commit an explicit ``BEGIN IMMEDIATE`` block
+        (e.g. commit_handoff_atomic) on exit; participation must be passive.
+        """
+        if self.conn.in_transaction:
+            yield
+        else:
+            with self.conn:
+                yield
+
     def initialize(self) -> None:
         with self._lock:
             with self.conn:
@@ -301,7 +315,7 @@ class SQLiteStore:
     def upsert_source(self, source: AgentSource) -> str:
         source_id = source.id or str(uuid.uuid4())
         now = utcnow().isoformat()
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             existing = self.conn.execute(
                 "SELECT id FROM agent_sources WHERE provider=? AND surface=? AND root_path=?",
                 (source.provider, source.surface, source.root_path),
@@ -348,14 +362,14 @@ class SQLiteStore:
             return dict(row) if row else None
 
     def set_source_enabled(self, source_id: str, enabled: bool) -> None:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 "UPDATE agent_sources SET enabled=?, updated_at=? WHERE id=?",
                 (int(enabled), utcnow().isoformat(), source_id),
             )
 
     def mark_source_synced(self, source_id: str, status: str = "ok") -> None:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 "UPDATE agent_sources SET last_sync_at=?, status=?, updated_at=? WHERE id=?",
                 (utcnow().isoformat(), status, utcnow().isoformat(), source_id),
@@ -370,7 +384,7 @@ class SQLiteStore:
         description: str | None = None,
     ) -> str:
         now = utcnow().isoformat()
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             existing = self.conn.execute(
                 "SELECT id FROM projects WHERE canonical_root=?", (canonical_root,)
             ).fetchone()
@@ -396,7 +410,7 @@ class SQLiteStore:
 
     def upsert_session(self, session: SessionInfo) -> str:
         now = utcnow().isoformat()
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             source_row = self.conn.execute("SELECT provider FROM agent_sources WHERE id=?", (session.source_id,)).fetchone()
             provider = source_row["provider"] if source_row else None
             existing = None
@@ -476,8 +490,9 @@ class SQLiteStore:
         task_id: str | None = None,
         day: str | None = None,
         event_type: str | None = None,
-        limit: int = 100,
+        limit: int | None = 100,
         offset: int = 0,
+        project_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         sql = """SELECT sessions.*, agent_sources.provider, agent_sources.surface, agent_sources.display_name AS source_name
                  FROM sessions JOIN agent_sources ON agent_sources.id=sessions.source_id"""
@@ -492,6 +507,12 @@ class SQLiteStore:
         if project_id:
             where.append("sessions.project_id=?")
             params.append(project_id)
+        if project_ids is not None:
+            if project_ids:
+                where.append("sessions.project_id IN (" + ",".join("?" for _ in project_ids) + ")")
+                params.extend(project_ids)
+            else:
+                where.append("1=0")
         if day:
             where.append("substr(sessions.updated_at,1,10)=?")
             params.append(day)
@@ -500,8 +521,10 @@ class SQLiteStore:
             params.append(event_type)
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY sessions.updated_at DESC LIMIT ? OFFSET ?"
-        params.extend((limit, offset))
+        sql += " ORDER BY sessions.updated_at DESC, sessions.id ASC"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
         with self._lock:
             rows = _rows(self.conn.execute(sql, params))
         for row in rows:
@@ -522,7 +545,7 @@ class SQLiteStore:
         return result
 
     def update_session_time_range(self, session_id: str) -> None:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             row = self.conn.execute(
                 "SELECT MIN(timestamp) started_at, MAX(timestamp) updated_at FROM events WHERE session_id=?",
                 (session_id,),
@@ -536,21 +559,21 @@ class SQLiteStore:
     def set_session_status(self, session_id: str, status: str) -> None:
         if status not in {"active", "completed", "failed", "unknown"}:
             raise ValueError(f"unsupported session status: {status}")
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 "UPDATE sessions SET status=?, updated_at=? WHERE id=?",
                 (status, utcnow().isoformat(), session_id),
             )
 
     def set_session_parent(self, session_id: str, parent_session_id: str) -> None:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 "UPDATE sessions SET parent_session_id=?, updated_at=? WHERE id=?",
                 (parent_session_id, utcnow().isoformat(), session_id),
             )
 
     def set_session_active_branch(self, session_id: str, active_branch_id: str | None) -> None:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 "UPDATE sessions SET active_branch_id=?, updated_at=? WHERE id=?",
                 (active_branch_id, utcnow().isoformat(), session_id),
@@ -584,7 +607,7 @@ class SQLiteStore:
         inserted = 0
         duplicates = 0
         usage_inserted = 0
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             for sequence, event in enumerate(events):
                 safe_payload = sanitize_value(event.payload)
                 safe_usage = sanitize_value(event.usage) if event.usage else None
@@ -748,15 +771,23 @@ class SQLiteStore:
             )
         return self._decode_event_rows(rows)
 
-    def search_events(self, query: str, limit: int = 100) -> list[dict[str, Any]]:
+    def search_events(self, query: str, limit: int = 100, project_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        project_filter = ""
+        project_params: list[Any] = []
+        if project_ids is not None:
+            if project_ids:
+                project_filter = " AND events.session_id IN (SELECT id FROM sessions WHERE project_id IN (" + ",".join("?" for _ in project_ids) + "))"
+                project_params.extend(project_ids)
+            else:
+                project_filter = " AND 1=0"
         rows: list[dict[str, Any]] = []
         with self._lock:
             try:
                 rows = _rows(
                     self.conn.execute(
-                        """SELECT events.* FROM events_fts JOIN events ON events.id=events_fts.event_id
-                           WHERE events_fts MATCH ? ORDER BY rank LIMIT ?""",
-                        (_fts_query(query), limit),
+                        f"""SELECT events.* FROM events_fts JOIN events ON events.id=events_fts.event_id
+                           WHERE events_fts MATCH ?{project_filter} ORDER BY rank LIMIT ?""",
+                        (_fts_query(query), *project_params, limit),
                     )
                 )
             except sqlite3.OperationalError:
@@ -765,8 +796,8 @@ class SQLiteStore:
             # so substring matching is intentionally kept as a correctness fallback.
             like_rows = _rows(
                 self.conn.execute(
-                    "SELECT * FROM events WHERE content_text LIKE ? ORDER BY timestamp DESC LIMIT ?",
-                    (f"%{query}%", limit),
+                    f"SELECT * FROM events WHERE content_text LIKE ?{project_filter} ORDER BY timestamp DESC LIMIT ?",
+                    (f"%{query}%", *project_params, limit),
                 )
             )
         merged: list[dict[str, Any]] = []
@@ -787,7 +818,7 @@ class SQLiteStore:
     def create_task(self, task: Task) -> str:
         task_id = task.id or str(uuid.uuid4())
         now = utcnow().isoformat()
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 """INSERT INTO tasks
                 (id,title,objective,project_id,status,priority,started_at,updated_at,confidence,source,metadata_json)
@@ -812,7 +843,7 @@ class SQLiteStore:
         if status not in {"active", "pending", "completed", "failed", "archived"}:
             raise ValueError(f"unsupported task status: {status}")
         completed_at = utcnow().isoformat() if status in {"completed", "failed"} else None
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 "UPDATE tasks SET status=?, completed_at=COALESCE(?, completed_at), updated_at=? WHERE id=?",
                 (status, completed_at, utcnow().isoformat(), task_id),
@@ -859,7 +890,7 @@ class SQLiteStore:
         return result
 
     def link_task_session(self, task_id: str, session_id: str, relation_type: str = "participant", confidence: float = 1.0) -> None:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 """INSERT OR IGNORE INTO task_sessions(id,task_id,session_id,relation_type,confidence)
                    VALUES (?,?,?,?,?)""",
@@ -871,7 +902,7 @@ class SQLiteStore:
             )
 
     def merge_tasks(self, target_task_id: str, source_task_ids: list[str]) -> None:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             for source_id in source_task_ids:
                 if source_id == target_task_id:
                     continue
@@ -904,7 +935,7 @@ class SQLiteStore:
 
     def split_task(self, source_task_id: str, session_ids: list[str], new_title: str) -> str:
         new_task_id = self.create_task(Task(title=new_title, source="manual-split"))
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             for session_id in session_ids:
                 row = self.conn.execute(
                     "SELECT relation_type,confidence FROM task_sessions WHERE task_id=? AND session_id=?",
@@ -952,7 +983,7 @@ class SQLiteStore:
         size: int | None = None,
         sha256: str | None = None,
     ) -> str:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             existing = self.conn.execute(
                 "SELECT id FROM artifacts WHERE session_id=? AND path=? AND operation=?",
                 (session_id, path, operation),
@@ -994,7 +1025,8 @@ class SQLiteStore:
         handoff_id = record.id or str(uuid.uuid4())
         if kind not in {"manual", "periodic", "shutdown", "legacy"}:
             raise ValueError(f"unsupported handoff kind: {kind}")
-        with self._lock, self.conn:
+
+        def _write() -> None:
             save_seq = int(self.conn.execute("SELECT COALESCE(MAX(save_seq),0)+1 next FROM handoffs").fetchone()["next"])
             self.conn.execute(
                 """INSERT INTO handoffs(id,task_id,source_session_id,target_agent,package_version,content_json,content_markdown,kind,save_seq)
@@ -1011,7 +1043,81 @@ class SQLiteStore:
                     save_seq,
                 ),
             )
+
+        with self._lock:
+            if self.conn.in_transaction:
+                _write()
+            else:
+                with self.conn:
+                    _write()
         return handoff_id
+
+    def commit_handoff_atomic(
+        self,
+        record: HandoffRecord,
+        *,
+        kind: str = "manual",
+        canvas_id: str | None = None,
+        canvas_revision: int | None = None,
+        output_node_id: str | None = None,
+        parent_handoff_id: str | None = None,
+        input_hash: str,
+        content_hash: str,
+        request_operation: str | None = None,
+        request_id: str | None = None,
+        request_input_hash: str | None = None,
+        source_hash: str | None = None,
+        generation_hash: str | None = None,
+        audit_manifest: dict[str, Any] | None = None,
+        source_check: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Write handoff + inputs + request key inside one BEGIN IMMEDIATE tx.
+
+        Any failure rolls the whole transaction back, so a crash after creating
+        the handoff can never leave an orphan snapshot behind.
+        """
+        with self._lock:
+            if self.conn.in_transaction:
+                self.conn.commit()
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if request_operation and request_id:
+                    row = self.conn.execute(
+                        "SELECT * FROM request_keys WHERE operation=? AND request_id=?",
+                        (request_operation, request_id),
+                    ).fetchone()
+                    if row:
+                        if row["input_hash"] != request_input_hash:
+                            raise ValueError("REVISION_CONFLICT: request_id was already used with different input")
+                        if not row["result_id"]:
+                            raise ValueError("REQUEST_IN_FLIGHT: request_id is already being processed")
+                        existing = self._get_handoff_unlocked(str(row["result_id"]))
+                        if existing:
+                            self.conn.execute("COMMIT")
+                            return existing
+                if source_check is not None:
+                    source_check()
+                handoff_id = self.create_handoff(record, kind=kind)
+                self.attach_handoff_input(
+                    handoff_id,
+                    canvas_id=canvas_id,
+                    canvas_revision=canvas_revision,
+                    output_node_id=output_node_id,
+                    parent_handoff_id=parent_handoff_id,
+                    input_hash=input_hash,
+                    content_hash=content_hash,
+                    source_hash=source_hash,
+                    generation_hash=generation_hash,
+                    audit_manifest=audit_manifest,
+                )
+                if request_operation and request_id:
+                    self.save_request_key(request_operation, request_id, str(request_input_hash or ""), handoff_id)
+                self.conn.execute("COMMIT")
+            except BaseException:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+        return self.get_handoff(handoff_id) or {"id": handoff_id}
 
     def list_handoffs(
         self,
@@ -1063,7 +1169,7 @@ class SQLiteStore:
         last_modified_at: str | None = None,
         parser_version: str | None = None,
     ) -> None:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 """INSERT INTO sync_cursors(id,source_id,source_path,file_identity,byte_offset,line_offset,last_line_hash,file_size,last_modified_at,parser_version,last_synced_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
@@ -1093,7 +1199,7 @@ class SQLiteStore:
         self, source_path: str, line_no: int, error: str, raw_excerpt: str, source_id: str | None = None
     ) -> None:
         excerpt = str(sanitize_value(raw_excerpt[:1000]))
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             existing = self.conn.execute(
                 """SELECT id FROM parse_errors
                    WHERE COALESCE(source_id,'')=COALESCE(?, '') AND source_path=? AND line_no=? AND error=? AND raw_excerpt=?""",
@@ -1386,7 +1492,7 @@ class SQLiteStore:
             row = self.conn.execute("SELECT COUNT(*) c FROM events WHERE session_id=?", (session_id,)).fetchone()
         return int(row["c"])
 
-    def list_projects_detailed(self, query: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def list_projects_detailed(self, query: str | None = None, limit: int | None = 100) -> list[dict[str, Any]]:
         sql = """SELECT projects.*, MAX(sessions.updated_at) last_activity_at,
                    (SELECT MAX(last_sync_at) FROM agent_sources) last_sync_at,
                    COUNT(DISTINCT sessions.id) session_count
@@ -1396,8 +1502,10 @@ class SQLiteStore:
         if query:
             sql += " WHERE projects.name LIKE ?"
             params.append(f"%{query}%")
-        sql += " GROUP BY projects.id ORDER BY COALESCE(last_activity_at, projects.updated_at) DESC LIMIT ?"
-        params.append(limit)
+        sql += " GROUP BY projects.id ORDER BY COALESCE(last_activity_at, projects.updated_at) DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         with self._lock:
             return _rows(self.conn.execute(sql, params))
 
@@ -1423,7 +1531,7 @@ class SQLiteStore:
             updates.append("updated_at=?")
             params.append(utcnow().isoformat())
             params.append(task_id)
-            with self._lock, self.conn:
+            with self._lock, self._write_tx():
                 self.conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id=?", params)
 
 
@@ -1436,12 +1544,12 @@ class SQLiteStore:
             return dict(row) if row else None
 
     def delete_task_session_link_by_id(self, link_id: str) -> bool:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             cursor = self.conn.execute("DELETE FROM task_sessions WHERE id=?", (link_id,))
             return cursor.rowcount > 0
 
     def unlink_task_session(self, task_id: str, session_id: str, relation_type: str = "participant") -> bool:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             cursor = self.conn.execute(
                 "DELETE FROM task_sessions WHERE task_id=? AND session_id=? AND relation_type=?",
                 (task_id, session_id, relation_type),
@@ -1452,7 +1560,7 @@ class SQLiteStore:
         if action not in {"link", "ignore", "reset"}:
             raise ValueError("action must be link, ignore or reset")
         now = utcnow().isoformat()
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 """INSERT INTO task_candidate_reviews(id,task_id,session_id,action,link_id,created_at,updated_at)
                    VALUES (?,?,?,?,?,?,?)
@@ -1480,7 +1588,7 @@ class SQLiteStore:
             return dict(row) if row else None
 
     def save_request_key(self, operation: str, request_id: str, input_hash: str, result_id: str | None) -> dict[str, Any]:
-        with self._lock, self.conn:
+        def _write() -> dict[str, Any]:
             existing = self.conn.execute(
                 "SELECT * FROM request_keys WHERE operation=? AND request_id=?",
                 (operation, request_id),
@@ -1502,6 +1610,46 @@ class SQLiteStore:
             )
             return {"operation": operation, "request_id": request_id, "input_hash": input_hash, "result_id": result_id}
 
+        with self._lock:
+            if self.conn.in_transaction:
+                return _write()
+            with self.conn:
+                return _write()
+
+    def claim_request_key(self, operation: str, request_id: str, input_hash: str) -> tuple[str, dict[str, Any]]:
+        """Atomically reserve an idempotency key before doing the work.
+
+        Returns (state, row):
+          - "existing": a finished result is stored; return it to the caller.
+          - "reserved": this caller owns the in-flight reservation and must
+            call save_request_key with the result_id, or release_request_key
+            when the work fails.
+          - "in_flight": another caller holds the reservation.
+        Raises ValueError("REVISION_CONFLICT...") when the input differs.
+        """
+        with self._lock, self._write_tx():
+            row = self.conn.execute(
+                "SELECT * FROM request_keys WHERE operation=? AND request_id=?",
+                (operation, request_id),
+            ).fetchone()
+            if row:
+                data = dict(row)
+                if data["input_hash"] != input_hash:
+                    raise ValueError("REVISION_CONFLICT: request_id was already used with different input")
+                return ("existing" if data.get("result_id") else "in_flight", data)
+            self.conn.execute(
+                "INSERT INTO request_keys(operation,request_id,input_hash,result_id) VALUES (?,?,?,NULL)",
+                (operation, request_id, input_hash),
+            )
+            return ("reserved", {"operation": operation, "request_id": request_id, "input_hash": input_hash, "result_id": None})
+
+    def release_request_key(self, operation: str, request_id: str) -> None:
+        with self._lock, self._write_tx():
+            self.conn.execute(
+                "DELETE FROM request_keys WHERE operation=? AND request_id=? AND result_id IS NULL",
+                (operation, request_id),
+            )
+
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self._lock:
             row = self.conn.execute("SELECT value_json FROM app_settings WHERE key=?", (key,)).fetchone()
@@ -1513,24 +1661,34 @@ class SQLiteStore:
             return default
 
     def set_setting(self, key: str, value: Any) -> None:
-        with self._lock, self.conn:
+        with self._lock, self._write_tx():
             self.conn.execute(
                 """INSERT INTO app_settings(key,value_json,updated_at) VALUES (?,?,?)
                    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
                 (key, _json(value), utcnow().isoformat()),
             )
 
-    def get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self.conn.execute("SELECT * FROM handoffs WHERE id=?", (handoff_id,)).fetchone()
-            if not row:
-                return None
-            result = dict(row)
-            input_row = self.conn.execute("SELECT * FROM handoff_inputs WHERE handoff_id=?", (handoff_id,)).fetchone()
+    def _get_handoff_unlocked(self, handoff_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM handoffs WHERE id=?", (handoff_id,)).fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        input_row = self.conn.execute("SELECT * FROM handoff_inputs WHERE handoff_id=?", (handoff_id,)).fetchone()
         result["content_json"] = json.loads(result.get("content_json") or "{}")
         if input_row:
             result["input"] = dict(input_row)
+            audit_manifest_raw = result["input"].pop("audit_manifest_json", None)
+            try:
+                result["audit_manifest"] = json.loads(audit_manifest_raw) if audit_manifest_raw else {}
+            except (TypeError, ValueError):
+                result["audit_manifest"] = {}
+        else:
+            result["audit_manifest"] = {}
         return result
+
+    def get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._get_handoff_unlocked(handoff_id)
 
     def latest_handoff(self, task_id: str, kind: str | None = None) -> tuple[dict[str, Any] | None, list[str]]:
         warnings: list[str] = []
@@ -1576,14 +1734,26 @@ class SQLiteStore:
         parent_handoff_id: str | None,
         input_hash: str,
         content_hash: str,
+        source_hash: str | None = None,
+        generation_hash: str | None = None,
+        audit_manifest: dict[str, Any] | None = None,
     ) -> None:
-        with self._lock, self.conn:
+        def _write() -> None:
             self.conn.execute(
                 """INSERT OR REPLACE INTO handoff_inputs
-                   (handoff_id,canvas_id,canvas_revision,output_node_id,parent_handoff_id,input_hash,content_hash)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (handoff_id, canvas_id, canvas_revision, output_node_id, parent_handoff_id, input_hash, content_hash),
+                   (handoff_id,canvas_id,canvas_revision,output_node_id,parent_handoff_id,input_hash,content_hash,
+                    source_hash,generation_hash,audit_manifest_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (handoff_id, canvas_id, canvas_revision, output_node_id, parent_handoff_id, input_hash, content_hash,
+                 source_hash, generation_hash, _json(audit_manifest or {})),
             )
+
+        with self._lock:
+            if self.conn.in_transaction:
+                _write()
+            else:
+                with self.conn:
+                    _write()
 
     def compare_rows_updated_after(self, table: str, column: str, row_id: str, timestamp: str) -> bool:
         if not re.fullmatch(r"[a-z_]+", table) or not re.fullmatch(r"[a-z_]+", column):

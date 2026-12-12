@@ -4,6 +4,25 @@ import { EmptyState, PageHeader } from '../components/Layout'
 import { ProviderBadge, providerClass } from '../components/ProviderBadge'
 import { formatDateTime } from '../utils'
 
+function renderItem(item: any): string {
+  if (typeof item === 'string') return item
+  return item?.text ?? item?.subject ?? JSON.stringify(item)
+}
+
+function DiffColumn({ title, added, removed }: { title: string; added?: any[]; removed?: any[] }) {
+  const plus = added ?? []
+  const minus = removed ?? []
+  const empty = !plus.length && !minus.length
+  return (
+    <div>
+      <strong>{title}{empty ? '（无变化）' : ''}</strong>
+      {plus.slice(0, 6).map((item: any, index: number) => <span key={`a-${index}`}>+ {renderItem(item)}</span>)}
+      {minus.slice(0, 6).map((item: any, index: number) => <span key={`r-${index}`}>− {renderItem(item)}</span>)}
+      {(plus.length > 6 || minus.length > 6) && <span>…共 {plus.length + minus.length} 项变化</span>}
+    </div>
+  )
+}
+
 export function Handoffs() {
   const [items, setItems] = useState<any[]>([])
   const [selected, setSelected] = useState<any>()
@@ -68,13 +87,18 @@ export function Handoffs() {
       </div>
       {diff && (
         <section className="card section-card">
-          <div className="section-heading"><div><h2>快照差异</h2><p>两个上下文快照之间的 Markdown diff</p></div></div>
+          <div className="section-heading"><div><h2>快照差异</h2><p>两个上下文快照之间的分区对比与 Markdown diff</p></div></div>
           <div className="section-body">
-            {comparison?.v1_evidence_missing && <p className="settings-note">至少一个旧 v1 快照缺少逐条证据；以下比较仅基于正文和可用字段。</p>}
+            {comparison?.v1_evidence_missing && <p className="settings-note">至少一个旧 v1 快照缺少逐条证据；以下比较仅基于正文和可用字段，建议重新生成快照以恢复证据绑定。</p>}
             {comparison && (
               <div className="compare-summary">
-                <div><strong>新增决定</strong>{(comparison.decisions?.added ?? []).map((item: string) => <span key={item}>{item}</span>)}</div>
-                <div><strong>移除决定</strong>{(comparison.decisions?.removed ?? []).map((item: string) => <span key={item}>{item}</span>)}</div>
+                <DiffColumn title="新增决定" added={comparison.decisions?.added} />
+                <DiffColumn title="移除决定" removed={comparison.decisions?.removed} />
+                <DiffColumn title="约束变化" added={comparison.constraints?.added} removed={comparison.constraints?.removed} />
+                <DiffColumn title="待办变化" added={comparison.pending?.added} removed={comparison.pending?.removed} />
+                <DiffColumn title="失败尝试变化" added={comparison.failed_attempts?.added} removed={comparison.failed_attempts?.removed} />
+                <DiffColumn title="冲突/改口" added={comparison.conflicts?.added} removed={comparison.conflicts?.removed} />
+                <DiffColumn title="出处会话" added={comparison.sources?.added} removed={comparison.sources?.removed} />
                 <div><strong>预算</strong><span>{comparison.budget?.a?.actual_tokens ?? '—'} → {comparison.budget?.b?.actual_tokens ?? '—'}</span></div>
               </div>
             )}

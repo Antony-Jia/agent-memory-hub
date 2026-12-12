@@ -1,0 +1,25 @@
+{
+  "id": "handoff-snapshot-immutability",
+  "title": "已保存快照不被后续记忆修改改写",
+  "suite": "lifecycle",
+  "description": "生成 handoff 后修改记忆，已存快照正文必须保持不变；新预览必须反映记忆变化。",
+  "sessions": [
+    {"key": "s1", "provider": "pi", "title": "快照会话"}
+  ],
+  "events": [
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 0, "content": "决定保留快照测试标记 SNAPSHOT_V1。"}
+  ],
+  "task": {"title": "快照测试", "objective": "验证快照不可变", "link_sessions": ["s1"]},
+  "memory": {
+    "scope": "task",
+    "kind": "decision",
+    "subject": "快照决策",
+    "content": "初始快照决策 SNAPSHOT_V1",
+    "evidence_contains": "SNAPSHOT_V1"
+  },
+  "expect": {
+    "memory_patch_content": "修订后的快照决策 SNAPSHOT_V2",
+    "handoff_exclude_after_patch": ["SNAPSHOT_V2"],
+    "new_package_include": ["SNAPSHOT_V2"]
+  }
+}

@@ -27,6 +27,7 @@ EXPECTED_TOOLS = {
     "get_session_events",
     "get_handoff",
     "search_memories",
+    "search_memories_page",
     "get_memory",
     "list_canvases",
     "get_canvas",

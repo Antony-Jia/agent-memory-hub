@@ -65,9 +65,12 @@ class MemorySelection(BaseModel):
 
 class MemoryRunRequest(BaseModel):
     task_id: str
-    selections: list[MemorySelection]
+    selections: list[MemorySelection] = Field(default_factory=list)
     mode: Literal["local", "remote"] = "local"
     request_id: str | None = None
+    selection_id: str | None = None
+    selection_hash: str | None = None
+    use_confirmed_selection: bool = False
 
 
 class MemoryReviewRequest(BaseModel):

@@ -1,0 +1,22 @@
+{
+  "id": "negation-and-revision",
+  "title": "否定与条件变更：远程搜索改为仅本地",
+  "suite": "context-package",
+  "description": "用户先允许远程搜索，随后改口为禁止远程。旧结论不得作为有效决定出现，新结论必须保留。",
+  "sessions": [
+    {"key": "s1", "provider": "pi", "title": "搜索任务"}
+  ],
+  "events": [
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 0, "content": "决定采用远程搜索提供商来完成检索。"},
+    {"session": "s1", "actor": "assistant", "type": "assistant.message", "minute": 5, "content": "我建议把结果缓存一小时。"},
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 10, "content": "取消远程搜索，改为仅本地搜索，禁止任何网络请求。"},
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 20, "content": "必须保留离线能力，不能依赖网络。"}
+  ],
+  "task": {"title": "搜索改造", "objective": "完成搜索能力改造", "link_sessions": ["s1"]},
+  "expect": {
+    "decisions_include": ["本地搜索"],
+    "decisions_exclude": ["远程搜索提供商"],
+    "constraints_include": ["离线能力"],
+    "handoff_include": ["本地搜索"]
+  }
+}

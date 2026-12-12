@@ -19,7 +19,7 @@ function initialTheme(): ThemeMode {
   return stored === 'light' ? 'light' : 'dark'
 }
 
-export function Layout({ page, onNavigate, children }: { page: string; onNavigate: (page: string) => void; children: ReactNode }) {
+export function Layout({ page, onNavigate, canvasDirty, children }: { page: string; onNavigate: (page: string) => void; canvasDirty?: boolean; children: ReactNode }) {
   const [theme, setTheme] = useState<ThemeMode>(initialTheme)
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -41,7 +41,7 @@ export function Layout({ page, onNavigate, children }: { page: string; onNavigat
               <span className="nav-dot" />
               <span className="nav-copy">
                 <strong>{item.label}</strong>
-                <small>{item.caption}</small>
+                <small>{`${item.caption}${item.id === 'Canvas' && canvasDirty ? ' · 未保存' : ''}`}</small>
               </span>
             </button>
           ))}

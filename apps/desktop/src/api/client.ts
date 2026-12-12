@@ -96,7 +96,7 @@ export const api = {
   splitTask: (taskId: string, sessionIds: string[], newTitle: string) =>
     request<any>(`/api/v1/tasks/${taskId}/split`, { method: 'POST', body: JSON.stringify({ session_ids: sessionIds, new_title: newTitle }) }),
   createHandoff: (taskId: string, targetAgent?: string) =>
-    request<any>(`/api/v1/tasks/${taskId}/handoff`, { method: 'POST', body: JSON.stringify({ export: false, target_agent: targetAgent || null }) }),
+    request<any>(`/api/v1/tasks/${taskId}/handoff`, { method: 'POST', body: JSON.stringify({ export: false, target_agent: targetAgent || null, use_llm: false }) }),
   handoffs: (params: Record<string, string | number | undefined> = {}) => request<any[]>(`/api/v1/handoffs${qs(params)}`),
   handoff: (id: string, format: 'json' | 'markdown' = 'json') => request<any>(`/api/v1/handoffs/${id}?format=${format}`),
   shutdownCheckpoint: () => request<any>('/api/v1/handoffs/shutdown-checkpoint', { method: 'POST', body: JSON.stringify({}) }),
@@ -109,7 +109,10 @@ export const api = {
   patchMemory: (id: string, body: Record<string, unknown>) => request<any>(`/api/v1/memories/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   reviewMemory: (id: string, body: Record<string, unknown>) => request<any>(`/api/v1/memories/${id}/review`, { method: 'POST', body: JSON.stringify(body) }),
   createMemoryRun: (body: Record<string, unknown>) => request<any>('/api/v1/memory-runs', { method: 'POST', body: JSON.stringify(body) }),
+  estimateMemoryRun: (body: Record<string, unknown>) => request<any>('/api/v1/memory-runs/estimate', { method: 'POST', body: JSON.stringify(body) }),
   memoryRun: (id: string) => request<any>(`/api/v1/memory-runs/${id}`),
+  cancelMemoryRun: (id: string) => request<any>(`/api/v1/memory-runs/${id}/cancel`, { method: 'POST' }),
+  retryMemoryRun: (id: string) => request<any>(`/api/v1/memory-runs/${id}/retry`, { method: 'POST' }),
   canvases: (taskId: string) => request<any[]>(`/api/v1/canvases${qs({ task_id: taskId })}`),
   createCanvas: (body: Record<string, unknown>) => request<any>('/api/v1/canvases', { method: 'POST', body: JSON.stringify(body) }),
   canvas: (id: string, revision?: number) => request<any>(`/api/v1/canvases/${id}${qs({ revision })}`),

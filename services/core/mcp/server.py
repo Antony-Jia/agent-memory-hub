@@ -7,10 +7,12 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from services.core.canvas_engine.engine import CanvasEngine
+from packages.contracts.events import utcnow
+from services.core.canvas_engine.engine import CanvasEngine, stable_hash
 from services.core.context_engine.engine import ContextEngine
 from services.core.context_engine.preview import ContextError, ContextPreviewService
 from services.core.database.store import SQLiteStore, resolve_db_path
+from services.core.llm.policy import remote_denial
 from services.core.memory_engine.engine import MemoryEngine
 from services.core.report_engine.engine import ReportEngine
 
@@ -96,13 +98,159 @@ class MCPReadOnlyServer:
         return item
 
     def _remote_allowed_for_task(self, task: dict[str, Any]) -> bool:
-        if os.environ.get("AMH_OPENCODE_ENABLED", "1").lower() in {"0", "false", "no", "off"}:
+        return remote_denial(self.store, task, instance_allowed=self.policy.get("remote_allowed")) is None
+
+    def _scope_hash(self, *parts: Any) -> str:
+        return hashlib.sha256(
+            json_dumps({"project_ids": self.policy.get("project_ids"), "parts": parts}).encode("utf-8")
+        ).hexdigest()[:24]
+
+    def _project_filter_ids(self, project_id: str | None) -> list[str] | None:
+        """Effective project filter pushed into SQL: explicit request wins,
+        otherwise the instance allow-list applies, otherwise no restriction."""
+        if project_id:
+            self._check_project(project_id)
+            return [project_id]
+        allowed = self.policy.get("project_ids")
+        return list(allowed) if allowed is not None else None
+
+    def _memory_is_effective(self, memory: dict[str, Any]) -> bool:
+        if memory.get("state") != "confirmed":
             return False
-        if not self.policy.get("remote_allowed"):
+        if memory.get("expires_at") and str(memory["expires_at"]) <= utcnow().isoformat():
             return False
-        policies = self.store.get_setting("project_policies", {}) or {}
-        project_policy = policies.get(task.get("project_id"), {}) if isinstance(policies, dict) else {}
-        return bool(project_policy.get("allow_remote"))
+        if memory.get("conflicts"):
+            return False
+        return True
+
+    def _filter_evidence(self, evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Drop evidence quotes whose source session is outside this instance's scope."""
+        output = []
+        for item in evidence or []:
+            session_id = item.get("session_id")
+            session = self.store.get_session(str(session_id)) if session_id else None
+            if not session or not self._project_allowed(session.get("project_id")):
+                continue
+            output.append(item)
+        return output
+
+    def _public_memory(self, memory: dict[str, Any]) -> dict[str, Any]:
+        result = dict(memory)
+        result.pop("revisions", None)
+        result["evidence"] = self._filter_evidence(memory.get("evidence") or [])
+        result["conflicts"] = []
+        return result
+
+    def _memory_scope_allowed(self, memory: dict[str, Any]) -> bool:
+        scope = memory.get("scope")
+        if scope == "project":
+            return self._project_allowed(memory.get("scope_id"))
+        if scope == "task":
+            task = self.store.get_task(str(memory.get("scope_id")))
+            return bool(task) and self._project_allowed(task.get("project_id"))
+        return memory.get("kind") == "preference"
+
+    def _handoff_sources_allowed(self, handoff: dict[str, Any]) -> bool:
+        """Verify every source embedded in a stored snapshot is still visible."""
+        content = handoff.get("content_json") or {}
+        project_ids: set[str | None] = set()
+
+        def session_project(session_id: Any) -> str | None | bool:
+            if not session_id:
+                return None
+            session = self.store.get_session(str(session_id))
+            if not session:
+                return False
+            return session.get("project_id")
+
+        for source in content.get("source_sessions") or []:
+            project = session_project(source.get("session_id"))
+            if project is False:
+                return False
+            project_ids.add(project)
+        for claim in content.get("claims") or []:
+            if claim.get("memory_id"):
+                memory = self.memories.get_memory(str(claim["memory_id"]))
+                if not memory or not self._memory_scope_allowed(memory):
+                    return False
+            for evidence in claim.get("evidence") or []:
+                project = session_project(evidence.get("session_id"))
+                if project is False:
+                    return False
+                if project is not None:
+                    project_ids.add(project)
+        return all(self._project_allowed(project_id) for project_id in project_ids)
+
+    def _canvas_node_project(self, node: dict[str, Any]) -> tuple[set[str | None], bool]:
+        """Return referenced project ids and whether every reference is verifiable."""
+        data = node.get("data") or {}
+        node_type = node.get("type")
+        projects: set[str | None] = set()
+        verifiable = True
+        if node_type == "session":
+            session = self.store.get_session(str(data.get("session_id") or ""))
+            if not session:
+                verifiable = False
+            else:
+                projects.add(session.get("project_id"))
+        elif node_type == "excerpt":
+            for event_id in data.get("event_ids") or []:
+                event = self.store.get_event(str(event_id))
+                if not event:
+                    verifiable = False
+                    continue
+                session = self.store.get_session(str(event.get("session_id") or ""))
+                if not session:
+                    verifiable = False
+                else:
+                    projects.add(session.get("project_id"))
+        elif node_type == "memory":
+            memory = self.memories.get_memory(str(data.get("memory_id") or ""))
+            if not memory:
+                verifiable = False
+            elif memory.get("scope") == "project":
+                projects.add(memory.get("scope_id"))
+            elif memory.get("scope") == "task":
+                task = self.store.get_task(str(memory.get("scope_id")))
+                if not task:
+                    verifiable = False
+                else:
+                    projects.add(task.get("project_id"))
+        elif node_type == "artifact":
+            artifact_id = str(data.get("artifact_id") or "")
+            if artifact_id:
+                with self.store._lock:
+                    row = self.store.conn.execute(
+                        "SELECT session_id FROM artifacts WHERE id=?", (artifact_id,)
+                    ).fetchone()
+                if not row:
+                    verifiable = False
+                else:
+                    session = self.store.get_session(str(row["session_id"]))
+                    if not session:
+                        verifiable = False
+                    else:
+                        projects.add(session.get("project_id"))
+        return projects, verifiable
+
+    def _filter_canvas_graph(self, graph: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        nodes = list(graph.get("nodes") or [])
+        kept: list[dict[str, Any]] = []
+        dropped: list[str] = []
+        allowed_node_ids: set[str] = set()
+        for node in nodes:
+            projects, verifiable = self._canvas_node_project(node)
+            if verifiable and all(self._project_allowed(project_id) for project_id in projects):
+                kept.append(node)
+                allowed_node_ids.add(str(node.get("id")))
+            else:
+                dropped.append(str(node.get("id")))
+        edges = [
+            edge
+            for edge in graph.get("edges") or []
+            if str(edge.get("source")) in allowed_node_ids and str(edge.get("target")) in allowed_node_ids
+        ]
+        return {**graph, "nodes": kept, "edges": edges}, dropped
 
     def _filter_events_by_project(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         allowed = self.policy.get("project_ids")
@@ -136,13 +284,16 @@ class MCPReadOnlyServer:
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
         params = params or {}
+        # Policies are re-read on every call so revocation takes effect without
+        # restarting the MCP process. Cursor scope hashes change with the
+        # policy, which invalidates cursors issued under the old scope.
+        self.policy = self._load_policy()
         if method == "search_history":
             limit = params.get("limit", 20)
-            events = self.store.search_events(params["query"], max(1, min(limit * 2, 100)))
-            events = self._filter_events_by_project(events)
-            if params.get("project_id"):
-                self._check_project(params["project_id"])
-                events = [event for event in events if (self.store.get_session(event.get("session_id")) or {}).get("project_id") == params["project_id"]]
+            filter_ids = self._project_filter_ids(params.get("project_id"))
+            events = self.store.search_events(
+                params["query"], max(1, min(limit * 2, 100)), project_ids=filter_ids
+            )
             public = []
             for event in events[:limit]:
                 item = self._public_event(event)
@@ -163,9 +314,8 @@ class MCPReadOnlyServer:
                 session["coverage"] = page["coverage"]
             return session
         if method == "get_task_context":
-            self._check_task(params["task_id"])
-            use_llm = params.get("use_llm", False)
             task = self._check_task(params["task_id"])
+            use_llm = bool(params.get("use_llm", False))
             if use_llm and not self._remote_allowed_for_task(task):
                 raise PermissionError("REMOTE_DISABLED: remote model access is disabled for this MCP instance or project")
             return self.context.build_package(params["task_id"], use_llm=use_llm).model_dump(mode="json")
@@ -199,31 +349,60 @@ class MCPReadOnlyServer:
             if self.policy.get("read_only") or not self.policy.get("write_snapshots"):
                 raise PermissionError("WRITE_DISABLED: this MCP instance is fully read-only")
             task = self._check_task(params["task_id"])
-            use_llm = params.get("use_llm", False)
+            use_llm = bool(params.get("use_llm", False))
             if use_llm and not self._remote_allowed_for_task(task):
                 raise PermissionError("REMOTE_DISABLED: remote model access is disabled for this MCP instance or project")
             request_id = params.get("request_id")
             if params.get("preview_id"):
+                operation = "context-commit"
+                operation_input = stable_hash(
+                    {
+                        "preview_id": str(params["preview_id"]),
+                        "input_hash": str(params.get("input_hash")),
+                        "content_hash": str(params.get("content_hash")),
+                    }
+                )
+            else:
+                operation = "mcp-create-handoff"
+                operation_input = str(
+                    params.get("input_hash")
+                    or f"legacy:{task['id']}:{params.get('target_agent')}:{params.get('source_session_id')}:{bool(use_llm)}"
+                )
+            if request_id:
+                existing = self.store.get_request_key(operation, request_id)
+                if existing:
+                    if existing["input_hash"] != operation_input:
+                        raise ValueError("REVISION_CONFLICT: request_id was already used with different input")
+                    if not existing.get("result_id"):
+                        raise ValueError("REQUEST_IN_FLIGHT: request_id is already being processed")
+                    handoff = self.store.get_handoff(str(existing["result_id"]))
+                    if handoff:
+                        handoff.pop("audit_manifest", None)
+                        return handoff
+            if params.get("preview_id"):
                 preview_task_id = self.previews.cached_task_id(str(params["preview_id"]))
                 if preview_task_id != params["task_id"]:
                     raise ValueError("INVALID_ARGUMENT: preview_id is missing, expired, or belongs to a different task")
-                return self.previews.commit(params["preview_id"], params.get("input_hash"), params.get("content_hash"), request_id)
-            if request_id:
-                input_hash = str(params.get("input_hash") or f"legacy:{task['id']}:{params.get('target_agent')}:{params.get('source_session_id')}:{bool(use_llm)}")
-                existing = self.store.get_request_key("mcp-create-handoff", request_id)
-                if existing:
-                    if existing["input_hash"] != input_hash:
-                        raise ValueError("REVISION_CONFLICT: request_id was already used with different input")
-                    handoff = self.store.get_handoff(str(existing.get("result_id")))
-                    if handoff:
-                        return handoff
+                handoff = self.previews.commit(
+                    params["preview_id"],
+                    params.get("input_hash"),
+                    params.get("content_hash"),
+                    request_id=request_id,
+                    request_operation=operation,
+                    request_input_hash=operation_input,
+                )
+                handoff.pop("audit_manifest", None)
+                return handoff
             record = self.context.create_handoff(
-                params["task_id"], params.get("target_agent"), params.get("source_session_id"), use_llm=use_llm
+                params["task_id"],
+                params.get("target_agent"),
+                params.get("source_session_id"),
+                use_llm=use_llm,
+                request_operation=operation if request_id else None,
+                request_id=request_id,
+                request_input_hash=operation_input if request_id else None,
             )
-            result = {"id": record.id, "content_json": record.content_json, "content_markdown": record.content_markdown}
-            if request_id:
-                self.store.save_request_key("mcp-create-handoff", request_id, input_hash, record.id)
-            return result
+            return {"id": record.id, "content_json": record.content_json, "content_markdown": record.content_markdown}
         if method == "get_daily_report":
             if self.policy.get("project_ids") is not None:
                 raise PermissionError("REMOTE_DISABLED: project-restricted MCP policy cannot safely aggregate daily reports")
@@ -233,29 +412,35 @@ class MCPReadOnlyServer:
                 raise PermissionError("REMOTE_DISABLED: project-restricted MCP policy cannot safely aggregate usage")
             return self.store.usage_summary(params.get("day"))
         if method == "list_projects":
-            rows = self.store.list_projects_detailed(query=params.get("query"), limit=params.get("limit", 20))
+            rows = self.store.list_projects_detailed(query=params.get("query"), limit=None)
             rows = [row for row in rows if self._project_allowed(row.get("id"))]
-            return {
-                "items": [
-                    {
-                        "id": row["id"],
-                        "name": row.get("name"),
-                        "last_activity_at": row.get("last_activity_at"),
-                        "last_sync_at": row.get("last_sync_at"),
-                        "session_count": row.get("session_count"),
-                    }
-                    for row in rows
-                ],
-                "next_cursor": None,
-                "has_more": False,
-                "warnings": [],
-            }
+            summaries = [
+                {
+                    "id": row["id"],
+                    "name": row.get("name"),
+                    "last_activity_at": row.get("last_activity_at"),
+                    "last_sync_at": row.get("last_sync_at"),
+                    "session_count": row.get("session_count"),
+                }
+                for row in rows
+            ]
+            return self._page(
+                summaries,
+                kind="mcp-projects",
+                limit=params.get("limit", 20),
+                cursor=params.get("cursor"),
+                extra={"scope_hash": self._scope_hash("list_projects", params.get("query"))},
+            )
         if method == "list_sessions":
-            project_id = params.get("project_id")
-            if project_id:
-                self._check_project(project_id)
-            rows = self.store.list_sessions(provider=params.get("provider"), project_id=project_id, task_id=params.get("task_id"), limit=500)
-            rows = [row for row in rows if self._project_allowed(row.get("project_id"))]
+            if params.get("task_id"):
+                self._check_task(str(params["task_id"]))
+            filter_ids = self._project_filter_ids(params.get("project_id"))
+            rows = self.store.list_sessions(
+                provider=params.get("provider"),
+                project_ids=filter_ids,
+                task_id=params.get("task_id"),
+                limit=None,
+            )
             summaries = [
                 {
                     "id": row["id"],
@@ -268,21 +453,71 @@ class MCPReadOnlyServer:
                 }
                 for row in rows
             ]
-            scope_hash = hashlib.sha256(json_dumps({
-                "project_id": project_id,
-                "task_id": params.get("task_id"),
-                "provider": params.get("provider"),
-                "allowed": self.policy.get("project_ids"),
-            }).encode("utf-8")).hexdigest()
-            return self._page(summaries, kind="mcp-sessions", limit=params.get("limit", 20), cursor=params.get("cursor"), extra={"scope_hash": scope_hash})
+            version = hashlib.sha256(
+                json_dumps(
+                    {
+                        "count": len(rows),
+                        "first": rows[0].get("updated_at") if rows else None,
+                        "last": rows[-1].get("updated_at") if rows else None,
+                    }
+                ).encode("utf-8")
+            ).hexdigest()[:16]
+            return self._page(
+                summaries,
+                kind="mcp-sessions",
+                limit=params.get("limit", 20),
+                cursor=params.get("cursor"),
+                extra={
+                    "scope_hash": self._scope_hash(
+                        "list_sessions",
+                        params.get("project_id"),
+                        params.get("task_id"),
+                        params.get("provider"),
+                        version,
+                    )
+                },
+            )
         if method == "get_session_events":
             return self._get_session_events(params)
         if method == "get_handoff":
             return self._get_handoff(params)
         if method == "search_memories":
-            self._check_project(params["project_id"])
-            return self.memories.search_memories(
-                project_id=params["project_id"], query=params.get("query"), task_id=params.get("task_id"), kind=params.get("kind"), limit=params.get("limit", 20)
+            project_id = params.get("project_id")
+            task_id = params.get("task_id")
+            self._check_project(project_id)
+            if task_id:
+                task = self._check_task(str(task_id))
+                if task.get("project_id") != project_id:
+                    raise denied("NOT_FOUND: task does not belong to the requested project")
+            effective = self.memories.search_memories_effective(
+                project_id=str(project_id), query=params.get("query"), task_id=task_id, kind=params.get("kind")
+            )
+            return effective[: max(1, min(int(params.get("limit", 20)), 100))]
+        if method == "search_memories_page":
+            project_id = params.get("project_id")
+            task_id = params.get("task_id")
+            self._check_project(project_id)
+            if task_id:
+                task = self._check_task(str(task_id))
+                if task.get("project_id") != project_id:
+                    raise denied("NOT_FOUND: task does not belong to the requested project")
+            effective = self.memories.search_memories_effective(
+                project_id=str(project_id), query=params.get("query"), task_id=task_id, kind=params.get("kind")
+            )
+            return self._page(
+                effective,
+                kind="mcp-memory-search",
+                limit=params.get("limit", 20),
+                cursor=params.get("cursor"),
+                extra={
+                    "scope_hash": self._scope_hash(
+                        "search_memories_page",
+                        project_id,
+                        task_id,
+                        params.get("query"),
+                        params.get("kind"),
+                    )
+                },
             )
         if method == "get_memory":
             memory = self.memories.get_memory(params["memory_id"], revision=params.get("revision"))
@@ -292,27 +527,31 @@ class MCPReadOnlyServer:
                 self._check_project(memory["scope_id"])
             elif memory["scope"] == "task":
                 self._check_task(memory["scope_id"])
+            elif memory["scope"] == "global" and memory.get("kind") != "preference":
+                raise denied("NOT_FOUND: memory not found")
             if params.get("revision") and int(params["revision"]) < int(memory["current_revision"]):
                 return {"stale": True, "replacement_id": memory["id"], "current_revision": memory["current_revision"], "state": memory["state"]}
-            return memory
+            if not self._memory_is_effective(memory):
+                raise denied("NOT_FOUND: memory not found")
+            return self._public_memory(memory)
         if method == "list_canvases":
             self._check_task(params["task_id"])
-            rows = self.canvases.list_canvases(params["task_id"], limit=params.get("limit", 20))
-            return {
-                "items": [
-                    {"id": row["id"], "title": row["title"], "current_revision": row["current_revision"], "outputs": row.get("outputs") or []}
-                    for row in rows
-                ],
-                "next_cursor": None,
-                "has_more": False,
-                "warnings": [],
-            }
+            page = self.canvases.canvas_page(
+                params["task_id"], params.get("limit", 20), params.get("cursor"),
+                scope=self._scope_hash("list_canvases", params["task_id"]),
+            )
+            page["items"] = [
+                {key: row[key] for key in ("id", "title", "current_revision", "outputs")}
+                for row in page["items"]
+            ]
+            return page
         if method == "get_canvas":
             canvas = self.canvases.get_canvas(params["canvas_id"], revision=params.get("revision"))
             if not canvas:
                 raise denied("NOT_FOUND: canvas not found")
             self._check_task(canvas["task_id"])
             graph = canvas.get("graph") or {}
+            graph, dropped = self._filter_canvas_graph(graph)
             nodes = []
             for node in graph.get("nodes", []):
                 data = dict(node.get("data") or {})
@@ -327,21 +566,26 @@ class MCPReadOnlyServer:
                 "edges": graph.get("edges") or [],
                 "validation": canvas.get("validation"),
                 "output_node_id": params.get("output_node_id"),
+                "omitted_nodes": dropped,
             }
         if method == "preview_context":
-            self._check_task(params["task_id"])
+            task = self._check_task(params["task_id"])
             from packages.contracts.contexts import ContextPreviewRequest
 
+            use_llm = bool(params.get("use_llm", False))
+            if use_llm and not self._remote_allowed_for_task(task):
+                raise PermissionError("REMOTE_DISABLED: remote compression is disabled for this MCP instance or project")
             request = ContextPreviewRequest(
                 task_id=params["task_id"],
                 canvas_id=params.get("canvas_id"),
                 canvas_revision=params.get("canvas_revision"),
                 output_node_id=params.get("output_node_id"),
                 target_agent=params.get("target_agent"),
+                model=params.get("model"),
                 purpose=params.get("purpose", "continue"),
                 budget_tokens=params.get("budget_tokens", 8000),
                 strict=params.get("strict", False),
-                use_llm=False,
+                use_llm=use_llm,
             )
             result = self.previews.preview(request)
             if len(result["text"]) > MAX_RESPONSE_CHARS:
@@ -417,19 +661,45 @@ class MCPReadOnlyServer:
             raise denied("NOT_FOUND: handoff not found")
         task = self.store.get_task(handoff["task_id"])
         self._check_project((task or {}).get("project_id"))
+        if not self._handoff_sources_allowed(handoff):
+            raise denied("NOT_FOUND: handoff sources are outside the configured MCP project scope")
         format = params.get("format", "markdown")
         content = handoff["content_markdown"] if format == "markdown" else json_dumps(handoff["content_json"])
-        if len(content) > MAX_RESPONSE_CHARS and params.get("text_offset") is None:
-            raise ValueError("RESPONSE_TOO_LARGE: use text_offset to page this handoff")
-        offset = int(params.get("text_offset") or 0)
+        if len(content) > MAX_RESPONSE_CHARS and params.get("text_offset") is None and params.get("cursor") is None:
+            raise ValueError("RESPONSE_TOO_LARGE: use text_offset or cursor to page this handoff")
+        content_hash = handoff.get("input", {}).get("content_hash") or hashlib.sha256(content.encode("utf-8")).hexdigest()
+        scope_hash = self._scope_hash("get_handoff", handoff["id"], (task or {}).get("project_id"))
+        offset = 0
+        expected_hash = params.get("content_hash")
+        cursor = params.get("cursor")
+        if cursor:
+            if params.get("text_offset") is not None:
+                raise ValueError("INVALID_ARGUMENT: cursor and text_offset cannot be combined")
+            try:
+                payload = self.store._decode_cursor(cursor)
+            except ValueError as exc:
+                raise ValueError("STALE_CURSOR: invalid cursor") from exc
+            if payload.get("kind") != "handoff-text" or payload.get("handoff_id") != handoff["id"]:
+                raise ValueError("STALE_CURSOR: cursor belongs to a different handoff")
+            if payload.get("format") != format:
+                raise ValueError("STALE_CURSOR: cursor belongs to a different format")
+            if payload.get("scope_hash") != scope_hash:
+                raise ValueError("STALE_CURSOR: cursor authorization scope changed")
+            expected_hash = payload.get("content_hash") or expected_hash
+            offset = int(payload.get("offset") or 0)
+        else:
+            offset = int(params.get("text_offset") or 0)
         if offset:
-            expected_hash = params.get("content_hash")
-            actual_hash = handoff.get("input", {}).get("content_hash") or hashlib.sha256(content.encode("utf-8")).hexdigest()
-            if expected_hash and expected_hash != actual_hash:
+            if expected_hash and expected_hash != content_hash:
                 raise ValueError("STALE_CURSOR: content_hash does not match the requested handoff")
         chunk_size = 24000
         chunk = content[offset:offset + chunk_size] if offset or len(content) > chunk_size else content
         next_offset = offset + len(chunk)
+        next_cursor = None
+        if next_offset < len(content):
+            next_cursor = self.store._encode_cursor(
+                {"kind": "handoff-text", "handoff_id": handoff["id"], "format": format, "offset": next_offset, "content_hash": content_hash, "scope_hash": scope_hash}
+            )
         return {
             "id": handoff["id"],
             "task_id": handoff["task_id"],
@@ -438,9 +708,10 @@ class MCPReadOnlyServer:
             "created_at": handoff.get("created_at"),
             "format": format,
             "content": chunk,
-            "content_json": handoff["content_json"] if format == "json" and len(content) <= chunk_size else None,
-            "content_hash": handoff.get("input", {}).get("content_hash") or hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "content_json": handoff["content_json"] if format == "json" and offset == 0 and len(content) <= chunk_size else None,
+            "content_hash": content_hash,
             "next_text_offset": next_offset if next_offset < len(content) else None,
+            "next_cursor": next_cursor,
             "warnings": warnings,
         }
 
@@ -513,11 +784,11 @@ def create_mcp_server(store: SQLiteStore) -> FastMCP:
         return service.call("get_agent_usage", {"day": day})
 
     @server.tool()
-    def list_projects(query: str | None = None, limit: int = 20) -> dict[str, Any]:
-        return service.call("list_projects", {"query": query, "limit": limit})
+    def list_projects(query: str | None = None, limit: int = 20, cursor: str | None = None) -> dict[str, Any]:
+        return service.call("list_projects", {"query": query, "limit": limit, "cursor": cursor})
 
     @server.tool()
-    def list_sessions(project_id: str, task_id: str | None = None, provider: str | None = None, limit: int = 20, cursor: str | None = None) -> dict[str, Any]:
+    def list_sessions(project_id: str | None = None, task_id: str | None = None, provider: str | None = None, limit: int = 20, cursor: str | None = None) -> dict[str, Any]:
         return service.call("list_sessions", {"project_id": project_id, "task_id": task_id, "provider": provider, "limit": limit, "cursor": cursor})
 
     @server.tool()
@@ -542,10 +813,11 @@ def create_mcp_server(store: SQLiteStore) -> FastMCP:
         kind: str | None = None,
         text_offset: int | None = None,
         content_hash: str | None = None,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
         return service.call(
             "get_handoff",
-            {"handoff_id": handoff_id, "task_id": task_id, "format": format, "kind": kind, "text_offset": text_offset, "content_hash": content_hash},
+            {"handoff_id": handoff_id, "task_id": task_id, "format": format, "kind": kind, "text_offset": text_offset, "content_hash": content_hash, "cursor": cursor},
         )
 
     @server.tool()
@@ -553,12 +825,16 @@ def create_mcp_server(store: SQLiteStore) -> FastMCP:
         return service.call("search_memories", {"project_id": project_id, "query": query, "task_id": task_id, "kind": kind, "limit": limit})
 
     @server.tool()
+    def search_memories_page(project_id: str, query: str | None = None, task_id: str | None = None, kind: str | None = None, limit: int = 20, cursor: str | None = None) -> dict[str, Any]:
+        return service.call("search_memories_page", {"project_id": project_id, "query": query, "task_id": task_id, "kind": kind, "limit": limit, "cursor": cursor})
+
+    @server.tool()
     def get_memory(memory_id: str, revision: int | None = None) -> dict[str, Any]:
         return service.call("get_memory", {"memory_id": memory_id, "revision": revision})
 
     @server.tool()
-    def list_canvases(task_id: str, limit: int = 20) -> dict[str, Any]:
-        return service.call("list_canvases", {"task_id": task_id, "limit": limit})
+    def list_canvases(task_id: str, limit: int = 20, cursor: str | None = None) -> dict[str, Any]:
+        return service.call("list_canvases", {"task_id": task_id, "limit": limit, "cursor": cursor})
 
     @server.tool()
     def get_canvas(canvas_id: str, revision: int | None = None, output_node_id: str | None = None) -> dict[str, Any]:
@@ -571,9 +847,11 @@ def create_mcp_server(store: SQLiteStore) -> FastMCP:
         canvas_revision: int | None = None,
         output_node_id: str | None = None,
         target_agent: str | None = None,
+        model: str | None = None,
         purpose: str = "continue",
         budget_tokens: int = 8000,
         strict: bool = False,
+        use_llm: bool = False,
     ) -> dict[str, Any]:
         return service.call(
             "preview_context",
@@ -583,9 +861,11 @@ def create_mcp_server(store: SQLiteStore) -> FastMCP:
                 "canvas_revision": canvas_revision,
                 "output_node_id": output_node_id,
                 "target_agent": target_agent,
+                "model": model,
                 "purpose": purpose,
                 "budget_tokens": budget_tokens,
                 "strict": strict,
+                "use_llm": use_llm,
             },
         )
 

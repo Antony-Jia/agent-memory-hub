@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from packages.contracts.canvases import CanvasGraph, CanvasSaveRequest
 from packages.contracts.contexts import ContextCommitRequest, ContextPreviewRequest
+from packages.contracts.events import utcnow
 from packages.contracts.memories import MemoryReviewRequest, MemoryRunRequest
 from packages.contracts.tasks import Task
 from services.core.canvas_engine.engine import CanvasEngine, CanvasError, stable_hash
@@ -27,6 +28,7 @@ from services.core.database.store import SQLiteStore, resolve_db_path
 from services.core.intelligence.branches import build_branch_tree
 from services.core.logging_config import configure_logging
 from services.core.llm import OpenCodeError
+from services.core.llm.policy import remote_denial
 from services.core.memory_engine.engine import MemoryEngine
 from services.core.report_engine.engine import ReportEngine
 from services.core.task_engine.engine import TaskEngine
@@ -71,6 +73,9 @@ async def start_background_collection(app: FastAPI, collector: CollectorService)
                         if source.get("enabled", True):
                             collector.sync_source(source["id"])
                     ContextEngine(app.state.store).create_periodic_checkpoints()
+                    previews_service = getattr(app.state, "previews", None)
+                    if previews_service is not None:
+                        previews_service.prune_cache()
 
                 await asyncio.to_thread(reconcile)
             except Exception:
@@ -155,6 +160,7 @@ class MemoryCreateRequest(BaseModel):
     reason: str | None = None
     evidence: list[dict[str, Any]] = Field(default_factory=list)
     expires_at: str | None = None
+    request_id: str | None = None
 
 
 class MemoryPatchRequest(BaseModel):
@@ -187,7 +193,7 @@ def error_response(exc: Exception) -> HTTPException:
     code = getattr(exc, "code", None) or (str(exc).split(":", 1)[0] if ":" in str(exc) else "INVALID_ARGUMENT")
     detail = str(exc)
     status = 422
-    if code in {"STALE_CURSOR", "STALE_PREVIEW", "REVISION_CONFLICT", "UNRESOLVED_CONFLICT", "SOURCE_CHANGED"}:
+    if code in {"STALE_CURSOR", "STALE_PREVIEW", "REVISION_CONFLICT", "UNRESOLVED_CONFLICT", "SOURCE_CHANGED", "REQUEST_IN_FLIGHT", "STALE_SELECTION", "SELECTION_CHANGED"}:
         status = 409
     elif code == "RESPONSE_TOO_LARGE":
         status = 413
@@ -213,6 +219,15 @@ def create_app(
     memories = MemoryEngine(store, llm=context.llm)
     canvases = CanvasEngine(store)
     previews = ContextPreviewService(store)
+    # Orphaned async work from a previous process must not stay queued/running
+    # forever, and in-flight idempotency reservations die with the process.
+    with store._lock, store.conn:
+        now = utcnow().isoformat()
+        store.conn.execute(
+            "UPDATE memory_runs SET status='failed', error='interrupted by service restart', updated_at=?, completed_at=? WHERE status IN ('queued','running')",
+            (now, now),
+        )
+        store.conn.execute("DELETE FROM request_keys WHERE result_id IS NULL")
     if auth_enabled is None:
         auth_enabled = os.environ.get("AMH_AUTH_DISABLED", "").lower() not in {"1", "true", "yes"}
     token = load_or_create_token() if auth_enabled else None
@@ -223,14 +238,19 @@ def create_app(
         try:
             yield
         finally:
-            await stop_background_collection(app)
+            try:
+                await asyncio.to_thread(memories.shutdown)
+            finally:
+                await stop_background_collection(app)
 
     app = FastAPI(title="Agent Memory Hub", version="0.5.0", lifespan=lifespan)
     app.state.store = store
     app.state.collector = collector
+    app.state.context_engine = context
     app.state.memory_engine = memories
     app.state.canvas_engine = canvases
     app.state.context_previews = previews
+    app.state.previews = previews
 
     app.add_middleware(
         CORSMiddleware,
@@ -247,13 +267,13 @@ def create_app(
         if supplied != token:
             raise HTTPException(status_code=401, detail="invalid or missing local API token")
 
-    def remote_allowed(task: dict[str, Any]) -> bool:
-        if os.environ.get("AMH_OPENCODE_ENABLED", "1").lower() in {"0", "false", "no", "off"}:
-            return False
-        policies = store.get_setting("project_policies", {}) or {}
-        project_id = task.get("project_id")
-        policy = policies.get(project_id, {}) if isinstance(policies, dict) else {}
-        return bool(policy.get("allow_remote"))
+    def remote_allowed(
+        task: dict[str, Any],
+        *,
+        instance_allowed: bool | None = None,
+        source_project_ids: Any = (),
+    ) -> bool:
+        return remote_denial(store, task, instance_allowed=instance_allowed, source_project_ids=source_project_ids) is None
 
     @app.get("/api/v1/health")
     def health() -> dict[str, Any]:
@@ -520,17 +540,42 @@ def create_app(
     @app.post("/api/v1/tasks/{task_id}/handoff", dependencies=[Depends(authenticate)])
     def create_handoff(task_id: str, body: HandoffRequest | None = None) -> dict[str, Any]:
         body = body or HandoffRequest()
+        # External requests default to local processing; legacy clients that
+        # send null are normalized to the same explicit false.
+        use_llm = bool(body.use_llm)
+        operation_input = ""
         try:
             task = store.get_task(task_id)
             if not task:
                 raise KeyError("task not found")
-            if body.use_llm and not remote_allowed(task):
+            if use_llm and not remote_allowed(task):
                 raise PermissionError("REMOTE_DISABLED: remote handoff generation is not allowed for this project or client")
+            if body.request_id:
+                operation_input = stable_hash({"task_id": task_id, **body.model_dump(mode="json", exclude={"request_id"})})
+                existing = store.get_request_key("create-handoff", body.request_id)
+                if existing:
+                    if existing["input_hash"] != operation_input:
+                        raise ValueError("REVISION_CONFLICT: request_id was already used with different input")
+                    if not existing.get("result_id"):
+                        raise ValueError("REQUEST_IN_FLIGHT: request_id is already being processed")
+                    existing_handoff = store.get_handoff(str(existing["result_id"]))
+                    if existing_handoff:
+                        return existing_handoff
+            request_kwargs = (
+                {"request_operation": "create-handoff", "request_id": body.request_id, "request_input_hash": operation_input}
+                if body.request_id
+                else {}
+            )
             if body.preview_id:
                 preview_task_id = previews.cached_task_id(str(body.preview_id))
                 if preview_task_id != task_id:
                     raise ContextError("INVALID_ARGUMENT", "preview_id is missing, expired, or belongs to a different task")
-                handoff = previews.commit(str(body.preview_id), str(body.input_hash), str(body.content_hash), body.request_id)
+                handoff = previews.commit(
+                    str(body.preview_id),
+                    str(body.input_hash),
+                    str(body.content_hash),
+                    **request_kwargs,
+                )
             elif body.canvas_id:
                 preview_request = ContextPreviewRequest(
                     task_id=task_id,
@@ -540,24 +585,24 @@ def create_app(
                     target_agent=body.target_agent,
                     budget_tokens=body.budget_tokens,
                     strict=body.strict,
-                    use_llm=bool(body.use_llm),
+                    use_llm=use_llm,
                 )
                 preview = previews.preview(preview_request)
-                handoff = previews.commit(preview["preview_id"], preview["input_hash"], preview["content_hash"], body.request_id)
+                handoff = previews.commit(
+                    preview["preview_id"],
+                    preview["input_hash"],
+                    preview["content_hash"],
+                    **request_kwargs,
+                )
             else:
-                if body.request_id:
-                    operation_input = stable_hash({"task_id": task_id, "target_agent": body.target_agent, "source_session_id": body.source_session_id, "use_llm": bool(body.use_llm)})
-                    existing = store.get_request_key("create-handoff", body.request_id)
-                    if existing:
-                        if existing["input_hash"] != operation_input:
-                            raise ContextError("REVISION_CONFLICT", "request_id was already used with different input")
-                        existing_handoff = store.get_handoff(str(existing.get("result_id")))
-                        if existing_handoff:
-                            return existing_handoff
-                record = context.create_handoff(task_id, body.target_agent, body.source_session_id, use_llm=body.use_llm)
+                record = context.create_handoff(
+                    task_id,
+                    body.target_agent,
+                    body.source_session_id,
+                    use_llm=use_llm,
+                    **request_kwargs,
+                )
                 handoff = store.get_handoff(str(record.id)) or {}
-                if body.request_id:
-                    store.save_request_key("create-handoff", body.request_id, operation_input, record.id)
             if body.export:
                 handoff["exports"] = context.export_handoff(handoff)
             return handoff
@@ -607,6 +652,10 @@ def create_app(
             "diff": diff,
             "decisions": section_diff("decisions"),
             "constraints": section_diff("constraints"),
+            "completed": section_diff("completed"),
+            "failed_attempts": section_diff("failed_attempts"),
+            "pending": section_diff("pending"),
+            "conflicts": section_diff("conflicts"),
             "sources": {"added": [item for item in lb_sources if item not in la_sources], "removed": [item for item in la_sources if item not in lb_sources]},
             "budget": {"a": left["content_json"].get("budget"), "b": right["content_json"].get("budget")},
             "input": {"a": left.get("input"), "b": right.get("input")},
@@ -644,21 +693,44 @@ def create_app(
         if not task:
             raise HTTPException(status_code=404, detail="task not found")
         input_hash = stable_hash(body.model_dump(mode="json"))
+        claim_id: str | None = None
+        claim_saved = False
         if body.request_id:
-            existing = store.get_request_key("memory-run", body.request_id)
-            if existing:
-                if existing["input_hash"] != input_hash:
-                    raise HTTPException(status_code=409, detail={"code": "REVISION_CONFLICT", "message": "request_id was already used with different input"})
-                run = memories.get_run(str(existing.get("result_id")))
+            try:
+                state, row = store.claim_request_key("memory-run", body.request_id, input_hash)
+            except ValueError as exc:
+                raise error_response(exc) from exc
+            if state == "existing":
+                run = memories.get_run(str(row.get("result_id")))
                 if run:
                     return run
+            elif state == "in_flight":
+                raise HTTPException(status_code=409, detail={"code": "REQUEST_IN_FLIGHT", "message": "request_id is already being processed"})
+            else:
+                claim_id = body.request_id
         try:
-            run = memories.start_run(body, remote_allowed=remote_allowed(task))
-            if body.request_id:
-                store.save_request_key("memory-run", body.request_id, input_hash, run["id"])
+            run = memories.start_run(body, remote_allowed=lambda: remote_allowed(task))
+            if claim_id:
+                store.save_request_key("memory-run", claim_id, input_hash, run["id"])
+                claim_saved = True
             return run
         except (KeyError, PermissionError, ValueError) as exc:
             raise error_response(exc) from exc
+        finally:
+            if claim_id and not claim_saved:
+                store.release_request_key("memory-run", claim_id)
+
+    @app.post("/api/v1/memory-runs/estimate", dependencies=[Depends(authenticate)])
+    def estimate_memory_run(body: MemoryRunRequest) -> dict[str, Any]:
+        task = store.get_task(body.task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="task not found")
+        try:
+            result = memories.estimate_run(body)
+        except (KeyError, ValueError) as exc:
+            raise error_response(exc) from exc
+        result["remote_allowed"] = remote_allowed(task)
+        return result
 
     @app.get("/api/v1/memory-runs/{run_id}", dependencies=[Depends(authenticate)])
     def get_memory_run(run_id: str) -> dict[str, Any]:
@@ -681,7 +753,7 @@ def create_app(
             if not existing:
                 raise KeyError("memory run not found")
             task = store.get_task(existing["task_id"]) or {}
-            return memories.retry_run(run_id, remote_allowed=remote_allowed(task))
+            return memories.retry_run(run_id, remote_allowed=lambda: remote_allowed(task))
         except (KeyError, ValueError, PermissionError) as exc:
             raise error_response(exc) from exc
 
@@ -702,10 +774,31 @@ def create_app(
 
     @app.post("/api/v1/memories", dependencies=[Depends(authenticate)], status_code=201)
     def create_memory(body: MemoryCreateRequest) -> dict[str, Any]:
+        claim_id: str | None = None
+        claim_saved = False
+        operation_input = ""
         try:
-            return memories.create_memory(**body.model_dump(mode="json"))
+            if body.request_id:
+                operation_input = stable_hash(body.model_dump(mode="json", exclude={"request_id"}))
+                state, row = store.claim_request_key("memory-create", body.request_id, operation_input)
+                if state == "existing":
+                    memory = memories.get_memory(str(row.get("result_id")))
+                    if memory:
+                        return memory
+                elif state == "in_flight":
+                    raise HTTPException(status_code=409, detail={"code": "REQUEST_IN_FLIGHT", "message": "request_id is already being processed"})
+                else:
+                    claim_id = body.request_id
+            memory = memories.create_memory(**body.model_dump(mode="json", exclude={"request_id"}))
+            if claim_id:
+                store.save_request_key("memory-create", claim_id, operation_input, memory["id"])
+                claim_saved = True
+            return memory
         except ValueError as exc:
             raise error_response(exc) from exc
+        finally:
+            if claim_id and not claim_saved:
+                store.release_request_key("memory-create", claim_id)
 
     @app.get("/api/v1/memories/{memory_id}", dependencies=[Depends(authenticate)])
     def get_memory(memory_id: str, revision: int | None = None) -> dict[str, Any]:
@@ -782,7 +875,7 @@ def create_app(
     @app.post("/api/v1/contexts/commit", dependencies=[Depends(authenticate)], status_code=201)
     def commit_context(body: ContextCommitRequest) -> dict[str, Any]:
         try:
-            return previews.commit(body.preview_id, body.input_hash, body.content_hash, body.request_id)
+            return previews.commit(body.preview_id, body.input_hash, body.content_hash, request_id=body.request_id)
         except (KeyError, ValueError, ContextError) as exc:
             raise error_response(exc) from exc
 
@@ -803,6 +896,7 @@ def create_app(
             store.set_setting("mcp_policy", body["mcp_policy"] or {})
         if "project_policies" in body:
             store.set_setting("project_policies", body["project_policies"] or {})
+        previews.invalidate_cache()
         return get_policies()
 
     @app.get("/api/v1/reports/daily", dependencies=[Depends(authenticate)])

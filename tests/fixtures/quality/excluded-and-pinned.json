@@ -1,0 +1,41 @@
+{
+  "id": "excluded-and-pinned",
+  "title": "排除边生效、固定项保留、出处变化可见",
+  "suite": "context-preview-budget",
+  "description": "exclude 边排除的内容不得进入预览正文；pinned 内容在预算紧张时优先保留并计入最小需求。",
+  "sessions": [
+    {"key": "s1", "provider": "pi", "title": "开发会话"},
+    {"key": "s2", "provider": "codex", "title": "测试会话"}
+  ],
+  "events": [
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 0, "content": "开发版要求保留 ZXQ_MARKER_DEV_ONLY 这个标记。"},
+    {"session": "s2", "actor": "user", "type": "user.message", "minute": 0, "content": "测试版要求保留 ZXQ_MARKER_TEST_ONLY 这个标记。"}
+  ],
+  "task": {"title": "双端交付", "objective": "分别生成开发与测试上下文", "link_sessions": ["s1", "s2"]},
+  "canvas": {
+    "outputs": [
+      {"key": "dev", "label": "开发版"},
+      {"key": "test", "label": "测试版"}
+    ],
+    "nodes": [
+      {"key": "dev-session", "type": "session", "label": "开发会话", "session": "s1"},
+      {"key": "test-session", "type": "session", "label": "测试会话", "session": "s2"},
+      {"key": "dev-excerpt", "type": "excerpt", "label": "开发片段", "events_contains": ["ZXQ_MARKER_DEV_ONLY"]},
+      {"key": "test-excerpt", "type": "excerpt", "label": "测试片段", "events_contains": ["ZXQ_MARKER_TEST_ONLY"]}
+    ],
+    "edges": [
+      {"source": "dev-session", "target": "dev", "type": "include"},
+      {"source": "dev-excerpt", "target": "dev", "type": "include", "pinned": true},
+      {"source": "test-session", "target": "test", "type": "include"},
+      {"source": "test-excerpt", "target": "test", "type": "include", "pinned": true},
+      {"source": "test-session", "target": "dev", "type": "exclude"}
+    ]
+  },
+  "budget_tokens": 8000,
+  "expect": {
+    "outputs": {
+      "dev": {"preview_include": ["ZXQ_MARKER_DEV_ONLY"], "preview_exclude": ["ZXQ_MARKER_TEST_ONLY"]},
+      "test": {"preview_include": ["ZXQ_MARKER_TEST_ONLY"], "preview_exclude": ["ZXQ_MARKER_DEV_ONLY"]}
+    }
+  }
+}

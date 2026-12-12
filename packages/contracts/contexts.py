@@ -15,7 +15,7 @@ class ContextPreviewRequest(BaseModel):
     purpose: str = "continue"
     budget_tokens: int = 8000
     strict: bool = False
-    use_llm: bool = False
+    use_llm: bool | None = None
 
 
 class BudgetInfo(BaseModel):
@@ -33,6 +33,8 @@ class ContextPreview(BaseModel):
     preview_id: str
     input_hash: str
     content_hash: str
+    source_hash: str | None = None
+    generation_hash: str | None = None
     text: str
     budget: BudgetInfo
     evidence: list[dict[str, Any]] = Field(default_factory=list)

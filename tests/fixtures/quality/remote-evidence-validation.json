@@ -1,0 +1,40 @@
+{
+  "id": "remote-evidence-validation",
+  "title": "远程提取的证据绑定：编造引文与越权角色必须被丢弃",
+  "suite": "memory-remote",
+  "description": "模型返回的候选必须引用真实 event_id 和原文片段；编造 quote、Agent 角色充当用户决定的候选必须被过滤。",
+  "sessions": [
+    {"key": "s1", "provider": "pi", "title": "远程提取验证"}
+  ],
+  "events": [
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 0, "content": "决定保留本地优先策略，禁止远程回退。"},
+    {"session": "s1", "actor": "assistant", "type": "assistant.message", "minute": 5, "content": "好的，我会按本地优先执行。"}
+  ],
+  "task": {"title": "远程提取验证", "objective": "验证远程提取证据", "link_sessions": ["s1"]},
+  "selections": [{"session": "s1"}],
+  "llm_candidates": [
+    {
+      "kind": "decision",
+      "content": "保留本地优先策略",
+      "reason": "用户明确决定",
+      "evidence": [{"event_id": "$event:0", "quote": "决定保留本地优先策略"}]
+    },
+    {
+      "kind": "decision",
+      "content": "编造的远程回退决定",
+      "reason": "quote 不在原文中",
+      "evidence": [{"event_id": "$event:0", "quote": "这段文字从未出现在会话里"}]
+    },
+    {
+      "kind": "constraint",
+      "content": "Agent 自称的约束",
+      "reason": "证据来自 assistant",
+      "evidence": [{"event_id": "$event:1", "quote": "我会按本地优先执行"}]
+    }
+  ],
+  "expect": {
+    "memories_include": ["本地优先"],
+    "memories_exclude": ["编造的远程回退决定", "Agent 自称的约束"],
+    "min_memories": 1
+  }
+}

@@ -29,6 +29,8 @@ class ContextPackage(BaseModel):
     parent_handoff_id: str | None = None
     input_hash: str | None = None
     content_hash: str | None = None
+    source_hash: str | None = None
+    generation_hash: str | None = None
     generated_at: datetime = Field(default_factory=utcnow)
 
 

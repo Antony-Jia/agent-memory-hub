@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import threading
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -19,6 +21,10 @@ MODEL_WINDOWS = {
     "gpt-5": 256000,
     "claude-sonnet": 200000,
 }
+
+COMPRESSION_ALGORITHM = "deterministic-context-v1"
+LOCAL_PROMPT_VERSION = "deterministic-v1"
+LLM_PROMPT_VERSION = "context-compress-v1"
 
 
 class ContextError(ValueError):
@@ -66,11 +72,14 @@ def token_counter_for(model: str | None, strict: bool):
 
 
 class ContextPreviewService:
-    def __init__(self, store: SQLiteStore):
+    def __init__(self, store: SQLiteStore, *, max_cache_entries: int = 50, max_cache_bytes: int = 128 * 1024 * 1024):
         self.store = store
         self.context = ContextEngine(store)
         self.canvases = CanvasEngine(store)
-        self.cache: dict[str, dict[str, Any]] = {}
+        self._cache_lock = threading.RLock()
+        self.cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.max_cache_entries = max(1, int(max_cache_entries))
+        self.max_cache_bytes = max(1024, int(max_cache_bytes))
 
     def _effective_budget(self, request: ContextPreviewRequest) -> tuple[int, str]:
         if request.budget_tokens <= 0:
@@ -81,14 +90,30 @@ class ContextPreviewService:
             return max(0, min(request.budget_tokens, model_window - overhead)), "user budget capped by model window minus system/tool/reply reserve"
         return request.budget_tokens, "handoff body only; model window overhead unknown"
 
-    def _input_hash(self, request: ContextPreviewRequest) -> tuple[str, dict[str, Any]]:
+    def _generation_config(self, request: ContextPreviewRequest, *, tokenizer_version: str) -> dict[str, Any]:
+        return {
+            "budget_tokens": request.budget_tokens,
+            "model": request.model,
+            "strict": bool(request.strict),
+            "use_llm": bool(request.use_llm),
+            "purpose": request.purpose,
+            "target_agent": request.target_agent,
+            "tokenizer_version": tokenizer_version,
+            "compression_algorithm": COMPRESSION_ALGORITHM,
+            "prompt_version": LLM_PROMPT_VERSION if request.use_llm else LOCAL_PROMPT_VERSION,
+        }
+
+    def _input_hash(self, request: ContextPreviewRequest, *, tokenizer_version: str | None = None) -> tuple[str, dict[str, Any]]:
         if bool(request.canvas_id) != bool(request.canvas_revision) or bool(request.canvas_id) != bool(request.output_node_id):
             raise ContextError("INVALID_ARGUMENT", "canvas_id, canvas_revision and output_node_id must be provided together")
         if request.canvas_id:
             merged = self.canvases.preview(request.canvas_id, int(request.canvas_revision or 0), str(request.output_node_id))
             if (merged.get("task") or {}).get("id") != request.task_id:
                 raise ContextError("INVALID_ARGUMENT", "canvas output does not belong to the requested task")
-            material = {
+            if merged.get("pinned_conflicts"):
+                raise ContextError("UNRESOLVED_CONFLICT", "固定内容与排除范围冲突，请调整画布后重试。",
+                                   {"node_ids": merged["pinned_conflicts"]})
+            source_material = {
                 "kind": "canvas",
                 "task_id": request.task_id,
                 "canvas_id": request.canvas_id,
@@ -97,24 +122,32 @@ class ContextPreviewService:
                 "input_hash": merged["input_hash"],
                 "items": merged["items"],
                 "evidence": merged["evidence"],
-                "purpose": request.purpose,
-                "target_agent": request.target_agent,
-                "algorithm": "deterministic-context-v1",
             }
-            return stable_hash(material), {"merged": merged, "material": material}
-        package = self.context.build_package(request.task_id, use_llm=False)
-        data = package.model_dump(mode="json", exclude={"generated_at"})
-        material = {
-            "kind": "task",
-            "package": data,
-            "purpose": request.purpose,
-            "target_agent": request.target_agent,
-            "algorithm": "deterministic-context-v1",
+            extra = {"merged": merged}
+        else:
+            package = self.context.build_package(request.task_id, use_llm=False)
+            data = package.model_dump(mode="json", exclude={"generated_at"})
+            source_material = {
+                "kind": "task",
+                "package": data,
+            }
+            extra = {"package": package}
+        source_hash = stable_hash(source_material)
+        tok_version = tokenizer_version or token_counter_for(request.model, request.strict)[1]
+        generation_config = self._generation_config(request, tokenizer_version=tok_version)
+        generation_hash = stable_hash(generation_config)
+        input_hash = stable_hash({"source_hash": source_hash, "generation_hash": generation_hash})
+        return input_hash, {
+            **extra,
+            "material": source_material,
+            "source_hash": source_hash,
+            "generation_hash": generation_hash,
+            "generation_config": generation_config,
         }
-        return stable_hash(material), {"package": package, "material": material}
 
-    def _source_data(self, request: ContextPreviewRequest) -> dict[str, Any]:
-        _input_hash, payload = self._input_hash(request)
+    def _source_data(self, request: ContextPreviewRequest, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        if payload is None:
+            _input_hash, payload = self._input_hash(request)
         if "merged" in payload:
             merged = payload["merged"]
             task = merged["task"]
@@ -146,7 +179,6 @@ class ContextPreviewService:
             warnings = list(data.get("warnings") or [])
             omitted = []
             conflicts = list(data.get("conflicts") or [])
-            data["next_action"] = package.recommended_next_action
             payload["package_data"] = data
         return {"task": task, "items": items, "evidence": evidence, "warnings": warnings, "omitted": omitted, "conflicts": conflicts, "raw": payload}
 
@@ -196,14 +228,39 @@ class ContextPreviewService:
             return None
         return trial, compressed
 
+    @staticmethod
+    def _legacy_evidence_matches(entry: dict[str, Any], item: dict[str, Any]) -> bool:
+        if item.get("event_id") is not None and entry.get("event_id") == item.get("event_id"):
+            return True
+        if item.get("memory_id") is not None and entry.get("memory_id") == item.get("memory_id"):
+            return True
+        if (
+            item.get("node_id") is not None
+            and entry.get("node_id") == item.get("node_id")
+            and item.get("event_id") is None
+            and entry.get("event_id") is None
+        ):
+            return True
+        if bool(item.get("text")) and entry.get("claim") == item.get("text"):
+            return True
+        return False
+
     def _render_within_budget(self, source: dict[str, Any], request: ContextPreviewRequest, effective_budget: int, count_tokens) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
         task = source["task"]
-        evidence_map: dict[int, dict[str, Any]] = {}
+        evidence_by_ref = {str(entry.get("ref")): entry for entry in source["evidence"] if entry.get("ref")}
+        evidence_map: dict[int, list[dict[str, Any]]] = {}
         for index, item in enumerate(source["items"], start=1):
-            for evidence in source["evidence"]:
-                if evidence.get("node_id") == item.get("node_id") or evidence.get("event_id") == item.get("event_id") or evidence.get("memory_id") == item.get("memory_id") or evidence.get("claim") == item.get("text"):
-                    evidence_map[index] = evidence
-                    break
+            matched: list[dict[str, Any]] = []
+            for ref in item.get("evidence_refs") or []:
+                entry = evidence_by_ref.get(str(ref)) if not isinstance(ref, dict) else ref
+                if entry is not None:
+                    matched.append(entry)
+            if not matched and item.get("item_id"):
+                matched = [entry for entry in source["evidence"] if entry.get("item_id") == item.get("item_id")]
+            if not matched:
+                matched = [entry for entry in source["evidence"] if self._legacy_evidence_matches(entry, item)]
+            if matched:
+                evidence_map[index] = matched
         conflict_lines = []
         for conflict in source["conflicts"]:
             subject = conflict.get("subject") or (conflict.get("existing") or {}).get("text") or "未解决冲突"
@@ -223,11 +280,12 @@ class ContextPreviewService:
         )
 
         def evidence_line(index: int) -> str | None:
-            evidence = evidence_map.get(index)
-            if not evidence:
-                return None
-            ref = evidence.get("event_id") or evidence.get("memory_id") or evidence.get("node_id") or evidence.get("artifact_id") or "source"
-            return f"- S{index}: {ref}"
+            entries = evidence_map.get(index) or []
+            refs = [
+                str(entry.get("ref") or entry.get("event_id") or entry.get("memory_id") or entry.get("node_id") or entry.get("artifact_id") or "source")
+                for entry in entries
+            ]
+            return f"- S{index}: {', '.join(refs[:8])}" if refs else None
 
         def item_cost(line: str, index: int) -> int:
             cost = count_tokens(line) + 4
@@ -262,6 +320,7 @@ class ContextPreviewService:
         items = sorted(enumerate(source["items"], start=1), key=lambda pair: (not bool(pair[1].get("pinned")), priority.get(pair[1].get("kind"), 9), pair[0]))
         accepted: list[tuple[int, dict[str, Any], str]] = []
         omitted = list(source["omitted"])
+        audit_omitted = list(source["omitted"])
         fixed_lines: list[tuple[int, dict[str, Any], str]] = []
         normal_lines: list[tuple[int, dict[str, Any], str]] = []
         fixed_tokens = base_tokens
@@ -325,36 +384,177 @@ class ContextPreviewService:
                 normal_lines.append((original_index, compressed_item, compressed_line))
                 remaining -= compressed_cost
                 compression_stats["llm_compressed" if compression_source == "llm" else "local_compressed"] += 1
-                omitted.append({"item": item.get("text"), "kind": item.get("kind"), "reason": "compressed for budget", "required_tokens": cost, "retained_tokens": compressed_cost, "action": "compressed", "compressor": compression_source})
+                meta = self._omitted_meta(item, reason="compressed for budget", action="compressed", compressor=compression_source, required_tokens=cost, retained_tokens=compressed_cost)
+                omitted.append(meta)
+                audit_omitted.append({**meta, "original_text": str(item.get("text") or "")})
             else:
-                omitted.append({"item": item.get("text"), "kind": item.get("kind"), "reason": "budget", "required_tokens": cost, "action": "omitted"})
+                meta = self._omitted_meta(item, reason="budget", action="omitted", required_tokens=cost)
+                omitted.append(meta)
+                audit_omitted.append({**meta, "original_text": str(item.get("text") or "")})
         accepted = [*fixed_lines, *normal_lines]
         text = render_document(accepted)
         actual = count_tokens(text)
         while actual > effective_budget and normal_lines:
             removed = normal_lines.pop()
-            omitted.append({"item": removed[1].get("text"), "kind": removed[1].get("kind"), "reason": "budget-final-render", "action": "omitted"})
+            meta = self._omitted_meta(removed[1], reason="budget-final-render", action="omitted")
+            omitted.append(meta)
+            audit_omitted.append({**meta, "original_text": str(removed[1].get("text") or "")})
             accepted = [*fixed_lines, *normal_lines]
             text = render_document(accepted)
             actual = count_tokens(text)
         if actual > effective_budget:
             raise ContextError("BUDGET_TOO_SMALL", "final rendered handoff exceeds budget after omission", {"minimum_required_tokens": actual})
         accepted_items = []
+        agent_evidence: list[dict[str, Any]] = []
+        seen_evidence_refs: set[str] = set()
         for row in sorted(accepted, key=lambda item: item[0]):
             item = dict(row[1])
             item["original_index"] = row[0]
             if evidence_map.get(row[0]):
-                item["evidence_refs"] = [evidence_map[row[0]]]
+                compressed = bool(item.get("compressed"))
+                item["evidence_refs"] = [self._sanitize_evidence_entry(entry, compressed=compressed) for entry in evidence_map[row[0]]]
+                for entry in item["evidence_refs"]:
+                    key = str(entry.get("ref")) if entry.get("ref") else json.dumps(entry, sort_keys=True, default=str)
+                    if key not in seen_evidence_refs:
+                        seen_evidence_refs.add(key)
+                        agent_evidence.append(entry)
             accepted_items.append(item)
-        return text, omitted, {"accepted_count": len(accepted), "item_count": len(source["items"]), "estimated_tokens": actual, "accepted_items": accepted_items, **compression_stats}
+        return text, omitted, {
+            "accepted_count": len(accepted),
+            "item_count": len(source["items"]),
+            "estimated_tokens": actual,
+            "accepted_items": accepted_items,
+            "agent_evidence": agent_evidence,
+            "audit_omitted": audit_omitted,
+            **compression_stats,
+        }
+
+    def _source_project_ids(self, request: ContextPreviewRequest, payload: dict[str, Any]) -> list[str | None]:
+        project_ids: list[str | None] = []
+        if "merged" in payload:
+            session_ids = {
+                str(item.get("session_id"))
+                for item in [*(payload["merged"].get("items") or []), *(payload["merged"].get("evidence") or [])]
+                if item.get("session_id")
+            }
+            for session_id in session_ids:
+                project_ids.append((self.store.get_session(session_id) or {}).get("project_id"))
+        else:
+            task = self.store.get_task(request.task_id) or {}
+            for link in task.get("sessions") or []:
+                project_ids.append((self.store.get_session(link["id"]) or {}).get("project_id"))
+        return project_ids
+
+    @staticmethod
+    def _estimate_entry_bytes(entry: dict[str, Any]) -> int:
+        return len(json.dumps(entry, ensure_ascii=False, default=str).encode("utf-8"))
+
+    def _policy_hash(self, project_ids: list[str | None]) -> str:
+        mcp_policy = self.store.get_setting("mcp_policy", {}) or {}
+        project_policies = self.store.get_setting("project_policies", {}) or {}
+        relevant = {str(pid): project_policies.get(str(pid)) for pid in project_ids if pid}
+        if "*" in project_policies:
+            relevant["*"] = project_policies["*"]
+        return stable_hash({"mcp_policy": mcp_policy, "project_policies": relevant})
+
+    def prune_cache(self) -> int:
+        evicted = 0
+        with self._cache_lock:
+            now = datetime.now(timezone.utc)
+            for key in [key for key, entry in self.cache.items() if entry.get("expires_at") is not None and entry["expires_at"] <= now]:
+                self.cache.pop(key, None)
+                evicted += 1
+            total_bytes = 0
+            for entry in self.cache.values():
+                if "size_bytes" not in entry:
+                    entry["size_bytes"] = self._estimate_entry_bytes(entry)
+                total_bytes += int(entry["size_bytes"])
+            while self.cache and (len(self.cache) > self.max_cache_entries or total_bytes > self.max_cache_bytes):
+                _key, entry = self.cache.popitem(last=False)
+                total_bytes -= int(entry.get("size_bytes") or 0)
+                evicted += 1
+        return evicted
+
+    def invalidate_cache(self, project_id: str | None = None) -> int:
+        with self._cache_lock:
+            if project_id is None:
+                count = len(self.cache)
+                self.cache.clear()
+                return count
+            keys = [
+                key
+                for key, entry in self.cache.items()
+                if entry.get("project_id") == project_id or project_id in (entry.get("source_project_ids") or ())
+            ]
+            for key in keys:
+                self.cache.pop(key, None)
+            return len(keys)
+
+    def cache_stats(self) -> dict[str, int]:
+        with self._cache_lock:
+            self.prune_cache()
+            return {
+                "entries": len(self.cache),
+                "bytes": sum(int(entry.get("size_bytes") or 0) for entry in self.cache.values()),
+                "max_entries": self.max_cache_entries,
+                "max_bytes": self.max_cache_bytes,
+            }
+
+    @staticmethod
+    def _sanitize_evidence_entry(entry: dict[str, Any], *, compressed: bool) -> dict[str, Any]:
+        clean = dict(entry)
+        if compressed:
+            clean.pop("quote", None)
+            clean.pop("claim", None)
+            clean["quote_omitted"] = True
+        return clean
+
+    @staticmethod
+    def _omitted_meta(
+        item: dict[str, Any],
+        *,
+        reason: str,
+        action: str,
+        compressor: str | None = None,
+        required_tokens: int | None = None,
+        retained_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        raw_text = str(item.get("text") or "")
+        entry: dict[str, Any] = {
+            "kind": item.get("kind"),
+            "reason": reason,
+            "action": action,
+            "original_chars": len(raw_text),
+            "original_hash": sha_text(raw_text)[:16] if raw_text else None,
+        }
+        for key in ("item_id", "node_id", "event_id", "memory_id"):
+            if item.get(key) is not None:
+                entry[key] = item[key]
+        if compressor:
+            entry["compressor"] = compressor
+        if required_tokens is not None:
+            entry["required_tokens"] = required_tokens
+        if retained_tokens is not None:
+            entry["retained_tokens"] = retained_tokens
+        return entry
 
     def preview(self, request: ContextPreviewRequest) -> dict[str, Any]:
         task = self.store.get_task(request.task_id)
         if not task:
             raise KeyError("task not found")
+        # Null/omitted use_llm is normalized to an explicit local-only request.
+        request.use_llm = bool(request.use_llm)
         count_tokens, counter_name, estimated = token_counter_for(request.model, request.strict)
-        input_hash, _payload = self._input_hash(request)
-        source = self._source_data(request)
+        input_hash, payload = self._input_hash(request, tokenizer_version=counter_name)
+        source_hash = payload["source_hash"]
+        generation_hash = payload["generation_hash"]
+        generation_config = payload["generation_config"]
+        source_project_ids = [task.get("project_id"), *self._source_project_ids(request, payload)]
+        if request.use_llm:
+            denial = self.context.remote_denial_for_task(task, source_project_ids=self._source_project_ids(request, payload))
+            if denial:
+                raise PermissionError(denial)
+        source = self._source_data(request, payload)
         effective, basis = self._effective_budget(request)
         text, omitted, render_stats = self._render_within_budget(source, request, effective, count_tokens)
         actual = count_tokens(text)
@@ -372,65 +572,142 @@ class ContextPreviewService:
             basis=basis,
         )
         accepted_items = render_stats.pop("accepted_items", [])
+        agent_evidence = render_stats.pop("agent_evidence", [])
+        audit_omitted = render_stats.pop("audit_omitted", list(omitted))
         result = {
             "preview_id": preview_id,
             "input_hash": input_hash,
+            "source_hash": source_hash,
+            "generation_hash": generation_hash,
             "content_hash": content_hash,
             "text": text,
             "budget": budget.model_dump(mode="json"),
-            "evidence": source["evidence"],
+            "evidence": agent_evidence,
             "omitted": omitted,
             "accepted_items": accepted_items,
             "warnings": source["warnings"],
             "expires_at": expires.isoformat(),
             "generation": {
-                "algorithm": "deterministic-context-v1",
+                "algorithm": COMPRESSION_ALGORITHM,
+                "tokenizer_version": generation_config["tokenizer_version"],
+                "compression_algorithm": generation_config["compression_algorithm"],
+                "prompt_version": generation_config["prompt_version"],
                 "use_llm": bool(request.use_llm and render_stats.get("llm_compressed")),
                 "compression_requested": bool(request.use_llm),
                 "local_fallback": bool(render_stats.get("local_compressed") or render_stats.get("llm_failures") or not request.use_llm),
                 **render_stats,
             },
         }
-        self.cache[preview_id] = {"request": request.model_dump(mode="json"), "result": result, "expires_at": expires, "input_hash": input_hash}
+        audit_manifest = {
+            "version": 1,
+            "task_id": request.task_id,
+            "source_hash": source_hash,
+            "generation_hash": generation_hash,
+            "input_hash": input_hash,
+            "content_hash": content_hash,
+            "selection": {
+                "task_id": request.task_id,
+                "canvas_id": request.canvas_id,
+                "canvas_revision": request.canvas_revision,
+                "output_node_id": request.output_node_id,
+                "purpose": request.purpose,
+                "target_agent": request.target_agent,
+            },
+            "generation": result["generation"],
+            "budget": result["budget"],
+            "omitted": audit_omitted,
+            "full_evidence": source["evidence"],
+            "warnings": source["warnings"],
+            "conflicts": source["conflicts"],
+        }
+        entry = {
+            "request": request.model_dump(mode="json"),
+            "result": result,
+            "audit_manifest": audit_manifest,
+            "expires_at": expires,
+            "input_hash": input_hash,
+            "source_hash": source_hash,
+            "generation_hash": generation_hash,
+            "project_id": task.get("project_id"),
+            "source_project_ids": source_project_ids,
+            "policy_hash": self._policy_hash(source_project_ids),
+        }
+        entry["size_bytes"] = self._estimate_entry_bytes(entry)
+        with self._cache_lock:
+            self.cache[preview_id] = entry
+            self.prune_cache()
         return result
 
 
     def cached_task_id(self, preview_id: str) -> str | None:
-        cached = self.cache.get(preview_id)
-        if not cached or cached["expires_at"] <= datetime.now(timezone.utc):
-            return None
-        try:
-            return str(cached["request"].get("task_id"))
-        except AttributeError:
-            return None
+        with self._cache_lock:
+            self.prune_cache()
+            cached = self.cache.get(preview_id)
+            if not cached or cached["expires_at"] <= datetime.now(timezone.utc):
+                return None
+            expected_policy = cached.get("policy_hash")
+            if expected_policy is not None and expected_policy != self._policy_hash(cached.get("source_project_ids") or [cached.get("project_id")]):
+                self.cache.pop(preview_id, None)
+                return None
+            try:
+                return str(cached["request"].get("task_id"))
+            except AttributeError:
+                return None
 
-    def commit(self, preview_id: str, input_hash: str, content_hash: str, request_id: str | None = None) -> dict[str, Any]:
-        cached = self.cache.get(preview_id)
+    def commit(
+        self,
+        preview_id: str,
+        input_hash: str,
+        content_hash: str,
+        request_id: str | None = None,
+        *,
+        request_operation: str = "context-commit",
+        request_input_hash: str | None = None,
+    ) -> dict[str, Any]:
+        operation_input = request_input_hash or stable_hash({"preview_id": preview_id, "input_hash": input_hash, "content_hash": content_hash})
+        # Idempotent replay is checked before the preview cache so retries with
+        # the same request_id still succeed after the cache expired or was cleared.
+        if request_id:
+            existing = self.store.get_request_key(request_operation, request_id)
+            if existing:
+                if existing["input_hash"] != operation_input:
+                    raise ContextError("REVISION_CONFLICT", "request_id was already used with different input")
+                if not existing.get("result_id"):
+                    raise ContextError("REQUEST_IN_FLIGHT", "request_id is already being processed")
+                handoff = self.store.get_handoff(str(existing["result_id"]))
+                if handoff:
+                    return handoff
+        with self._cache_lock:
+            self.prune_cache()
+            cached = self.cache.get(preview_id)
         if not cached or cached["expires_at"] <= datetime.now(timezone.utc):
             raise ContextError("STALE_PREVIEW", "preview is missing or expired; create a fresh preview")
+        expected_policy = cached.get("policy_hash")
+        if expected_policy is not None and expected_policy != self._policy_hash(cached.get("source_project_ids") or [cached.get("project_id")]):
+            with self._cache_lock:
+                self.cache.pop(preview_id, None)
+            raise ContextError("STALE_PREVIEW", "project policy changed after preview; create a fresh preview")
         result = cached["result"]
         if result["input_hash"] != input_hash or result["content_hash"] != content_hash:
             raise ContextError("STALE_PREVIEW", "preview hashes do not match")
         request = ContextPreviewRequest.model_validate(cached["request"])
-        current_hash, _payload = self._input_hash(request)
+        current_hash, payload = self._input_hash(request)
+        source_hash = cached.get("source_hash") or payload.get("source_hash")
+        generation_hash = cached.get("generation_hash") or payload.get("generation_hash")
+        audit_manifest = cached.get("audit_manifest") or {}
         if current_hash != input_hash:
             raise ContextError("STALE_PREVIEW", "sources changed after preview", {"expected": input_hash, "actual": current_hash})
-        operation_input = stable_hash({"preview_id": preview_id, "input_hash": input_hash, "content_hash": content_hash})
-        if request_id:
-            existing = self.store.get_request_key("context-commit", request_id)
-            if existing:
-                if existing["input_hash"] != operation_input:
-                    raise ContextError("REVISION_CONFLICT", "request_id was already used with different input")
-                handoff = self.store.get_handoff(str(existing.get("result_id")))
-                if handoff:
-                    return handoff
         task = self.store.get_task(request.task_id)
         if not task:
             raise KeyError("task not found")
-        source = self._source_data(request)
+        source = self._source_data(request, payload)
         parent = self.store.list_handoffs(task_id=request.task_id, limit=1)
         parent_id = parent[0]["id"] if parent else None
-        items = result.get("accepted_items") or source["items"]
+        items = result.get("accepted_items")
+        if items is None:
+            raise ContextError("STALE_PREVIEW", "preview cache is missing accepted_items")
+        if not items:
+            raise ContextError("NO_CONTENT", "preview contains no acceptable content to commit")
         def texts(*kinds: str) -> list[str]:
             return [str(item.get("text") or "") for item in items if item.get("kind") in kinds and item.get("text")]
         project = {}
@@ -439,14 +716,22 @@ class ContextPreviewService:
             if project_row:
                 project = {"id": project_row["id"], "name": project_row.get("name")}
         source_sessions: dict[str, dict[str, Any]] = {}
+        evidence_by_ref = {str(entry.get("ref")): entry for entry in source["evidence"] if entry.get("ref")}
         claims: list[dict[str, Any]] = []
         for index, item in enumerate(items, start=1):
-            evidence_items = list(item.get("evidence_refs") or [])
+            evidence_items: list[dict[str, Any]] = []
+            for ref in item.get("evidence_refs") or []:
+                if isinstance(ref, dict):
+                    evidence_items.append(ref)
+                else:
+                    entry = evidence_by_ref.get(str(ref))
+                    if entry is not None:
+                        evidence_items.append(entry)
+            if not evidence_items and item.get("item_id"):
+                evidence_items = [entry for entry in source["evidence"] if entry.get("item_id") == item.get("item_id")]
             if not evidence_items:
-                evidence_items = [
-                    evidence for evidence in source["evidence"]
-                    if evidence.get("node_id") == item.get("node_id") or evidence.get("event_id") == item.get("event_id") or evidence.get("memory_id") == item.get("memory_id") or evidence.get("claim") == item.get("text")
-                ]
+                evidence_items = [evidence for evidence in source["evidence"] if self._legacy_evidence_matches(evidence, item)]
+            evidence_items = [self._sanitize_evidence_entry(entry, compressed=bool(item.get("compressed"))) for entry in evidence_items]
             for evidence in evidence_items:
                 if evidence.get("session_id"):
                     source_sessions.setdefault(str(evidence["session_id"]), {"session_id": evidence["session_id"]})
@@ -454,6 +739,7 @@ class ContextPreviewService:
                 claims.append(
                     {
                         "id": f"claim-{index}",
+                        "item_id": item.get("item_id"),
                         "type": item.get("kind"),
                         "text": item.get("text"),
                         "memory_id": item.get("memory_id"),
@@ -475,6 +761,7 @@ class ContextPreviewService:
 
         artifact_items = [{"path": item.get("text"), "compressed": bool(item.get("compressed"))} for item in items if item.get("kind") == "artifact"]
         artifacts = artifact_items if artifact_items or any(item.get("kind") == "artifact" for item in original_items) else package_data.get("artifacts") or []
+        pending = section_values(("pending",), "pending")
         package_json = {
             "version": 2,
             "task": {"id": task["id"], "title": task.get("title"), "objective": task.get("objective"), "status": task.get("status")},
@@ -483,10 +770,10 @@ class ContextPreviewService:
             "decisions": section_values(("decision",), "decisions", "decision"),
             "constraints": section_values(("constraint",), "constraints", "constraint"),
             "failed_attempts": section_values(("failure",), "failed_attempts"),
-            "pending": section_values(("pending",), "pending"),
+            "pending": pending,
             "artifacts": artifacts,
             "source_sessions": list(source_sessions.values()) or package_data.get("source_sessions") or [],
-            "recommended_next_action": package_data.get("next_action") or "按交接正文继续。",
+            "recommended_next_action": pending[0] if pending else "按交接正文继续。",
             "generation": result["generation"],
             "selection": {
                 "task_id": request.task_id,
@@ -503,6 +790,8 @@ class ContextPreviewService:
             "evidence": result["evidence"],
             "parent_handoff_id": parent_id,
             "input_hash": input_hash,
+            "source_hash": source_hash,
+            "generation_hash": generation_hash,
             "content_hash": content_hash,
         }
         record = HandoffRecord(
@@ -512,16 +801,27 @@ class ContextPreviewService:
             content_json=package_json,
             content_markdown=result["text"],
         )
-        handoff_id = self.store.create_handoff(record, kind="manual")
-        self.store.attach_handoff_input(
-            handoff_id,
+        def verify_sources() -> None:
+            if self._input_hash(request)[0] != input_hash:
+                raise ContextError("STALE_PREVIEW", "sources changed after preview")
+
+        handoff = self.store.commit_handoff_atomic(
+            record,
+            kind="manual",
             canvas_id=request.canvas_id,
             canvas_revision=request.canvas_revision,
             output_node_id=request.output_node_id,
             parent_handoff_id=parent_id,
             input_hash=input_hash,
             content_hash=content_hash,
+            request_operation=request_operation if request_id else None,
+            request_id=request_id,
+            request_input_hash=operation_input if request_id else None,
+            source_hash=source_hash,
+            generation_hash=generation_hash,
+            audit_manifest=audit_manifest,
+            source_check=verify_sources,
         )
-        if request_id:
-            self.store.save_request_key("context-commit", request_id, operation_input, handoff_id)
-        return self.store.get_handoff(handoff_id) or {"id": handoff_id}
+        with self._cache_lock:
+            self.cache.pop(preview_id, None)
+        return handoff

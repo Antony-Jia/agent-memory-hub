@@ -1,0 +1,22 @@
+{
+  "id": "numbers-paths-time",
+  "title": "数字、路径和时间必须逐字保留",
+  "suite": "memory-local",
+  "description": "「最多 2 次」「至少 2 次」「2 天后失效」是不同约束，不能互相替代或被文本相似度放行。",
+  "sessions": [
+    {"key": "s1", "provider": "codex", "title": "索引维护"}
+  ],
+  "events": [
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 0, "content": "必须限制索引重建最多运行 2 次，超过就停。"},
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 5, "content": "必须保证索引重建至少运行 2 次才能发布。"},
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 10, "content": "构建产物必须写入 /opt/builds/release，2 天后失效需要清理。"}
+  ],
+  "task": {"title": "索引维护", "objective": "维护索引", "link_sessions": ["s1"]},
+  "selections": [{"session": "s1"}],
+  "expect": {
+    "confirm_all": true,
+    "memories_include": ["最多运行 2 次", "至少运行 2 次", "/opt/builds/release", "2 天后失效"],
+    "memories_count_contains": {"索引重建": 2},
+    "effective_include": ["/opt/builds/release"]
+  }
+}

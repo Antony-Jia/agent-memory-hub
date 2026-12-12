@@ -1,0 +1,24 @@
+{
+  "id": "budget-edge",
+  "title": "预算恰好够用与少 1 Token",
+  "suite": "context-preview-budget",
+  "description": "固定项（pinned）恰好等于预算时必须成功；预算少 1 token 时必须报 BUDGET_TOO_SMALL 并给出最小需求。",
+  "sessions": [
+    {"key": "s1", "provider": "pi", "title": "预算边界"}
+  ],
+  "events": [
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 0, "content": "必须保留 BUDGET_EDGE_PINNED 这条硬约束。"}
+  ],
+  "task": {"title": "预算边界", "objective": "验证预算边界", "link_sessions": ["s1"]},
+  "canvas": {
+    "outputs": [{"key": "out", "label": "输出"}],
+    "nodes": [
+      {"key": "pinned-excerpt", "type": "excerpt", "label": "固定片段", "events_contains": ["BUDGET_EDGE_PINNED"]}
+    ],
+    "edges": [
+      {"source": "pinned-excerpt", "target": "out", "type": "include", "pinned": true}
+    ]
+  },
+  "budget_edge": true,
+  "expect": {}
+}

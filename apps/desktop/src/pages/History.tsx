@@ -36,6 +36,37 @@ export function History() {
   useEffect(() => {
     api.projects().then(setProjects).catch(console.error)
     api.tasks().then(setTasks).catch(console.error)
+    try {
+      const raw = localStorage.getItem('amh:history-focus')
+      if (!raw) return
+      localStorage.removeItem('amh:history-focus')
+      const focus = JSON.parse(raw)
+      if (focus?.session_id) {
+        Promise.all([api.session(focus.session_id), api.branches(focus.session_id).catch(() => null)])
+          .then(async ([session, branches]) => {
+            const wanted = new Set((focus.event_ids ?? []).map(String))
+            let merged = session
+            let pages = 0
+            while (wanted.size && merged?.has_more && merged?.next_cursor && pages < 10) {
+              const loaded = new Set((merged.events ?? []).map((event: any) => String(event.id)))
+              if ([...wanted].every((id) => loaded.has(id))) break
+              const page = await api.sessionEvents(merged.id, { cursor: merged.next_cursor, limit: 200 })
+              merged = {
+                ...merged,
+                events: [...(merged.events ?? []), ...(page.items ?? [])],
+                has_more: page.has_more,
+                next_cursor: page.next_cursor,
+                coverage: page.coverage,
+              }
+              pages += 1
+            }
+            setSelected({ ...merged, branchTree: branches, __highlight: focus.event_ids ?? [] })
+          })
+          .catch(console.error)
+      }
+    } catch {
+      // ignore malformed focus payload
+    }
   }, [])
   useEffect(() => {
     api.sessions({ provider, project_id: projectId, task_id: taskId, event_type: eventType, day }).then(setSessions).catch(console.error)
@@ -127,7 +158,7 @@ export function History() {
               <div className="detail-actions">
                 {selected.source_metadata?.transcript_path && <button className="secondary" onClick={syncTranscript}>同步 Transcript</button>}
               </div>
-              <SessionTrace key={selected.id ?? 'event-detail'} session={selected} events={selected.events ?? []} usage={selected.usage} />
+              <SessionTrace key={selected.id ?? 'event-detail'} session={selected} events={selected.events ?? []} usage={selected.usage} highlightEventIds={selected.__highlight} taskId={taskId || undefined} />
               {selected.has_more && <button className="secondary" onClick={loadMoreEvents}>继续加载后续事件（已加载 {selected.events?.length ?? 0}/{selected.coverage?.total_events ?? '?'}）</button>}
               {(selected.artifacts ?? []).length > 0 && (
                 <details className="secondary-details">

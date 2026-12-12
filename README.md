@@ -2,7 +2,9 @@
 
 Local-first 的 Agent 工作历史统一管理台，目标是把 Pi、Antigravity、Codex 的会话历史转换为统一、持久、可检索、可关联、可恢复的数据资产。
 
-当前实现覆盖 [v0.2～v0.5 开发设计与验收计划](docs/development-v0.2-v0.5.md) 的主线能力：长会话分页、候选关联复核、记忆提取/裁决、交接画布、预算预览与快照版本，以及 18 个 stdio MCP 工具。真实模型质量和 20 个真实任务的产品验证仍需按该文档继续执行。
+当前实现覆盖 [v0.2～v0.5 开发设计与验收计划](docs/development-v0.2-v0.5.md) 的主线能力：长会话分页、候选关联复核、记忆提取/裁决、交接画布、预算预览与快照版本，以及 19 个 stdio MCP 工具。真实模型质量和 20 个真实任务的产品验证仍需按该文档继续执行。
+
+后续修复与验收见 [v0.5.1～v0.5.3 技术改进计划](docs/improvement-v0.5.1-v0.5.3.md)，优先处理远程授权、项目隔离、画布排除和交接证据。
 
 本仓库按照 `jobs.md` 的第一阶段设计实现：
 
@@ -13,11 +15,11 @@ Local-first 的 Agent 工作历史统一管理台，目标是把 Pi、Antigravit
 - Session / Event / Project / Task / Artifact / Usage / Handoff 数据模型
 - Context Package JSON + Markdown 交接包
 - 日报和 Token 使用统计
-- 版本化 SQLite 迁移（v1→v5）、启动前一致备份、并发迁移锁和幂等请求键
+- 版本化 SQLite 迁移（v1→v6）、启动前一致备份、并发迁移锁和幂等请求键
 - 事件稳定游标分页、任务候选确认/忽略/撤销、按主键读取 Handoff
 - Memory / MemoryRun / Canvas / Context Preview 本地业务服务
 - 预算控制、确定性本地合并、v2 交接包证据与版本比较
-- 基于 Python MCP SDK 的 stdio MCP Server（18 个工具，默认本地和受限）
+- 基于 Python MCP SDK 的 stdio MCP Server（19 个工具，默认本地和受限）
 - React + TypeScript + React Flow + Tauri 2 桌面端
 - Tauri 受控 Python sidecar：自动探测/启动本机 API、交接令牌、打包迁移资源
 
@@ -222,13 +224,14 @@ AMH_OPENCODE_ENABLED=1
 .venv/bin/amh-mcp
 ```
 
-当前 stdio MCP 暴露 18 个工具：
+当前 stdio MCP 暴露 19 个工具：
 
 ```text
 search_history, get_session, get_task_context, list_tasks, get_pending_tasks,
 search_similar_tasks, create_handoff, get_daily_report, get_agent_usage,
 list_projects, list_sessions, get_session_events, get_handoff,
-search_memories, get_memory, list_canvases, get_canvas, preview_context
+search_memories, search_memories_page, get_memory, list_canvases, get_canvas,
+preview_context
 ```
 
 行为边界：
@@ -297,13 +300,13 @@ cd apps/desktop && npm run build
 - Collector 全量导入、增量导入、文件替换和 Session Fork 父子关系
 - Codex App Server snapshot 导出和分页遍历
 - REST API、Artifact 索引、显式 Task ID 关联、Context Handoff、日报
-- v1→v5 迁移、备份、重复初始化和迁移锁
+- v1→v6 迁移、备份、重复初始化和迁移锁
 - 1,001/10,001 事件分页、乱序和同序号稳定游标、长历史改口保留
 - 任务候选忽略/撤销、跨项目隔离
 - Memory 异步提取、增量重跑、伪证据/越界证据拒绝、人工修订、过期、冲突替代
 - Canvas 环检测、排除优先、双输出、并发保存和非破坏性合并
 - 预算压缩、严格本地 tokenizer、预览失效、提交防重、v1/v2 快照比较
-- 真实 stdio MCP initialize/tools/list/tools/call、18 个工具名称和输入 Schema、授权范围、无效游标、只读、超大返回、提示注入字符串与模型禁用
+- 真实 stdio MCP initialize/tools/list/tools/call、19 个工具名称和输入 Schema、授权范围、无效游标、只读、超大返回、提示注入字符串与模型禁用
 
 本机开发环境的一次基准检查结果：10 万条事件批量入库约 3.1 秒，50 条全文搜索约 61ms，深分页 100 条约 181ms。真实本机数据的一次端到端验证覆盖了 Codex Rollout、Codex App Server snapshot 与 Antigravity transcript：120 个 JSONL 文件、约 2 万条事件、解析错误 0；无变更时第二次增量扫描约 0.4 秒且不重复入库。该结果只用于验证第一阶段量级可行性，不代表所有机器和后续 Agent 版本。
 

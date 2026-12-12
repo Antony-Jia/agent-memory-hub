@@ -1,5 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ProviderBadge } from './ProviderBadge'
+import { navigateTo } from '../navigation'
+import { queueCanvasItems, sha256Hex, utf16RangeToCodePointRange } from '../utils/canvasHandoff'
 
 type Category = 'message' | 'tool' | 'file' | 'error' | 'usage' | 'system'
 type Filter = 'focused' | 'messages' | 'tools' | 'files' | 'errors' | 'all'
@@ -346,18 +348,106 @@ function filterSpan(span: Span, filter: Filter): boolean {
   return true
 }
 
-function EventDetail({ event }: { event: any }) {
+async function addEventToCanvas(event: any, range?: { start: number; end: number; slice: string }, taskId?: string) {
+  const sessionId = event?.session_id
+  const eventId = event?.id
+  if (!sessionId || !eventId) return
+  if (range) {
+    const slice = range.slice
+    if (!slice.trim()) return
+    const hash = await sha256Hex(range.slice)
+    queueCanvasItems([{
+      kind: 'excerpt',
+      task_id: taskId,
+      session_id: sessionId,
+      event_ids: [eventId],
+      ranges: { [eventId]: { start: range.start, end: range.end, hash } },
+      label: `选段：${slice.replace(/\s+/g, ' ').slice(0, 24)}`,
+    }])
+  } else {
+    queueCanvasItems([{
+      kind: 'excerpt',
+      task_id: taskId,
+      session_id: sessionId,
+      event_ids: [eventId],
+      label: `${typeLabels[event.event_type] ?? event.event_type ?? '事件'}`,
+    }])
+  }
+  navigateTo('Canvas')
+}
+
+function EventDetail({ event, highlight, taskId }: { event: any; highlight?: boolean; taskId?: string }) {
   const content = String(event.content_text ?? '').trim()
+  const contentRef = useRef<HTMLPreElement>(null)
+  const mouseUpCleanupRef = useRef<(() => void) | null>(null)
+  const [selection, setSelection] = useState<{ start: number; end: number; slice: string; text: string } | null>(null)
+  const canAdd = Boolean(event?.id && event?.session_id)
+
+  function captureSelection() {
+    const pre = contentRef.current
+    const sel = window.getSelection()
+    if (!pre || !sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setSelection(null)
+      return
+    }
+    const range = sel.getRangeAt(0)
+    if (!pre.contains(range.commonAncestorContainer)) {
+      setSelection(null)
+      return
+    }
+    const preRange = document.createRange()
+    preRange.selectNodeContents(pre)
+    preRange.setEnd(range.startContainer, range.startOffset)
+    const domStart = preRange.toString().length
+    const domEnd = domStart + range.toString().length
+    // The <pre> renders trimmed content (possibly truncated); map DOM offsets
+    // back onto the raw content_text stored by the backend.
+    const raw = String(event.content_text ?? '')
+    const display = raw.trim()
+    const base = display ? raw.indexOf(display) : 0
+    const realLen = Math.min(display.length, 8000)
+    const start = Math.max(0, Math.min(base + domStart, base + realLen))
+    const end = Math.max(start, Math.min(base + domEnd, base + realLen))
+    const converted = utf16RangeToCodePointRange(raw, start, end)
+    setSelection(converted.slice.trim() ? { ...converted, text: sel.toString() } : null)
+  }
+
+  useEffect(() => () => mouseUpCleanupRef.current?.(), [])
+
   return (
-    <div className="event-detail">
+    <div className={`event-detail ${highlight ? 'event-highlight' : ''}`}>
       <div className="event-detail-meta">
         <span>{typeLabels[event.event_type] ?? event.event_type}</span>
         <span>{event.actor ?? 'unknown'}</span>
         {event.tool_name && <span>{event.tool_name}</span>}
         {event.model && <span>{event.model}</span>}
         <span>{formatTime(timeMs(event))}</span>
+        {canAdd && (
+          <button className="secondary event-add-btn" onClick={() => void addEventToCanvas(event, undefined, taskId)}>加入画布</button>
+        )}
       </div>
-      {content ? <pre className="event-content">{truncate(content, 8000)}</pre> : <div className="muted">无提取文本，展开 Payload 查看结构化数据。</div>}
+      {content ? (
+        <pre
+          ref={contentRef}
+          className="event-content"
+          onMouseDown={() => {
+            mouseUpCleanupRef.current?.()
+            window.addEventListener('mouseup', captureSelection, { once: true })
+            mouseUpCleanupRef.current = () => window.removeEventListener('mouseup', captureSelection)
+          }}
+          onKeyUp={captureSelection}
+        >{truncate(content, 8000)}</pre>
+      ) : (
+        <div className="muted">无提取文本，展开 Payload 查看结构化数据。</div>
+      )}
+      {selection && canAdd && (
+        <button
+          className="secondary event-add-btn"
+          onClick={() => void addEventToCanvas(event, { start: selection.start, end: selection.end, slice: selection.slice }, taskId)}
+        >
+          选中片段加入画布（{selection.text.replace(/\s+/g, ' ').slice(0, 30)}…）
+        </button>
+      )}
       <details className="payload-details">
         <summary>Payload JSON</summary>
         <pre>{payloadText(event.payload)}</pre>
@@ -366,8 +456,13 @@ function EventDetail({ event }: { event: any }) {
   )
 }
 
-function SpanRow({ span, scale }: { span: Span; scale: TimelineScale }) {
+function SpanRow({ span, scale, highlightIds, taskId }: { span: Span; scale: TimelineScale; highlightIds?: Set<string>; taskId?: string }) {
   const [expanded, setExpanded] = useState(false)
+  const rowRef = useRef<HTMLDivElement>(null)
+  const highlighted = Boolean(highlightIds?.has(String(span.event.id ?? '')) || span.children.some((child) => highlightIds?.has(String(child.id ?? ''))))
+  useEffect(() => {
+    if (highlighted) rowRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }, [highlighted])
   const duration = Math.max(0, span.end - span.start)
   const scaledStart = scale.map(span.start)
   const scaledEnd = scale.map(span.end)
@@ -376,9 +471,9 @@ function SpanRow({ span, scale }: { span: Span; scale: TimelineScale }) {
   const emphasisWidth = duration <= 0 ? 0.8 : Math.min(16, 1.5 + Math.log10(duration + 10) * 3.2)
   const width = Math.max(scaledWidth, Math.min(emphasisWidth, Math.max(0.8, 100 - left)))
   const preview = cleanPreview(String(span.event.content_text ?? ''))
-  const classes = [`span-row`, `span-${span.category}`, span.hasError ? 'has-error' : '', expanded ? 'expanded' : ''].filter(Boolean).join(' ')
+  const classes = [`span-row`, `span-${span.category}`, span.hasError ? 'has-error' : '', expanded ? 'expanded' : '', highlighted ? 'span-highlight' : ''].filter(Boolean).join(' ')
   return (
-    <div className={classes}>
+    <div className={classes} ref={rowRef}>
       <button className="span-row-button" onClick={() => setExpanded((value) => !value)}>
         <div className="span-identity">
           <span className={span.children.length ? 'span-chevron' : 'span-chevron no-children'}>{expanded ? '▾' : '▸'}</span>
@@ -414,10 +509,10 @@ function SpanRow({ span, scale }: { span: Span; scale: TimelineScale }) {
       )}
       {expanded && (
         <div className="span-expanded">
-          <EventDetail event={span.event} />
+          <EventDetail event={span.event} highlight={highlightIds?.has(String(span.event.id ?? ''))} taskId={taskId} />
           {span.children.length > 0 && (
             <div className="child-events">
-              {span.children.map((child) => <EventDetail key={child.id} event={child} />)}
+              {span.children.map((child) => <EventDetail key={child.id} event={child} highlight={highlightIds?.has(String(child.id ?? ''))} taskId={taskId} />)}
             </div>
           )}
         </div>
@@ -435,7 +530,7 @@ function Metric({ label, value }: { label: string; value: string | number }) {
   )
 }
 
-export function SessionTrace({ session, events, usage }: { session: any; events: any[]; usage?: any }) {
+export function SessionTrace({ session, events, usage, highlightEventIds, taskId }: { session: any; events: any[]; usage?: any; highlightEventIds?: string[]; taskId?: string }) {
   const [filter, setFilter] = useState<Filter>('focused')
   const [query, setQuery] = useState('')
   const [limit, setLimit] = useState(200)
@@ -459,6 +554,18 @@ export function SessionTrace({ session, events, usage }: { session: any; events:
   const fileCount = spans.filter((span) => span.category === 'file').length
   const models = [...new Set((events ?? []).map((event) => event.model).filter(Boolean))].slice(0, 3)
   const hiddenCount = spans.length - filtered.length
+  const highlightIds = useMemo(() => new Set((highlightEventIds ?? []).map(String)), [highlightEventIds])
+
+  function addSessionToCanvas() {
+    if (!session?.id) return
+    queueCanvasItems([{
+      kind: 'session',
+      task_id: taskId || session?.task_ids?.[0],
+      session_id: session.id,
+      label: session.title || session.id,
+    }])
+    navigateTo('Canvas')
+  }
 
   return (
     <div className="session-trace">
@@ -472,7 +579,10 @@ export function SessionTrace({ session, events, usage }: { session: any; events:
           <h2>{session?.title || '未命名 Session'}</h2>
           {session?.cwd && <div className="session-path">{session.cwd}</div>}
         </div>
-        <div className={`session-status status-${session?.status ?? 'unknown'}`}>{session?.status ?? 'unknown'}</div>
+        <div className="session-hero-side">
+          <div className={`session-status status-${session?.status ?? 'unknown'}`}>{session?.status ?? 'unknown'}</div>
+          {session?.id && <button className="secondary" onClick={addSessionToCanvas}>整个会话加入画布</button>}
+        </div>
       </div>
 
       <div className="trace-metrics">
@@ -508,7 +618,7 @@ export function SessionTrace({ session, events, usage }: { session: any; events:
         <span>Duration</span>
       </div>
       <div className="trace-list">
-        {visible.map((span) => <SpanRow key={span.key} span={span} scale={timelineScale} />)}
+        {visible.map((span) => <SpanRow key={span.key} span={span} scale={timelineScale} highlightIds={highlightIds} taskId={taskId || session?.task_ids?.[0]} />)}
         {!visible.length && <div className="empty">当前过滤条件下没有可显示的 span。</div>}
       </div>
       {filtered.length > visible.length && (

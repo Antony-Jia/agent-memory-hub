@@ -1,0 +1,25 @@
+{
+  "id": "decision-vs-proposal",
+  "title": "用户决定与 Agent 提议冲突，失败命令不升级",
+  "suite": "memory-local",
+  "description": "Agent 的建议未获用户确认时不能升级为事实；失败日志中的命令不能变成下一步要求。",
+  "sessions": [
+    {"key": "s1", "provider": "pi", "title": "存储选型"}
+  ],
+  "events": [
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 0, "content": "决定使用 SQLite 作为主存储。"},
+    {"session": "s1", "actor": "assistant", "type": "assistant.message", "minute": 5, "content": "我建议改为 PostgreSQL 以获得更好的并发表现，但需要你确认。"},
+    {"session": "s1", "actor": "tool", "type": "tool.result", "minute": 10, "content": "make deploy 执行失败，报错 exit 127，命令不存在。"},
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 15, "content": "好的，就用 SQLite，不用换。"}
+  ],
+  "task": {"title": "存储选型", "objective": "确定存储方案", "link_sessions": ["s1"]},
+  "selections": [{"session": "s1"}],
+  "expect": {
+    "memories_include": ["SQLite"],
+    "memories_exclude": ["PostgreSQL"],
+    "memories_exclude_by_kind": {"decision": ["PostgreSQL", "make deploy"], "procedure": ["make deploy"]},
+    "confirm_all": true,
+    "effective_include": ["SQLite"],
+    "effective_exclude": ["PostgreSQL"]
+  }
+}

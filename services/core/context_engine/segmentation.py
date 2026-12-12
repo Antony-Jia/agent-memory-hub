@@ -90,11 +90,18 @@ def segment_events(events: list[dict[str, Any]], max_chars: int = 4000) -> tuple
     return segments, coverage
 
 
-def batch_fingerprint(segment: dict[str, Any], *, model: str = "local-rules", prompt_version: str = "rules-v1") -> str:
+def batch_fingerprint(
+    segment: dict[str, Any],
+    *,
+    model: str = "local-rules",
+    prompt_version: str = "rules-v1",
+    scope: dict[str, Any] | None = None,
+) -> str:
     material = {
         "items": segment.get("fingerprint_material") or [],
         "model": model,
         "prompt_version": prompt_version,
-        "protocol_version": 1,
+        "protocol_version": 2,
+        "scope": scope or {},
     }
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()

@@ -18,6 +18,45 @@ def sha_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+MERGED_RANGE_MAX_CHARS = 3000
+
+
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    normalized = sorted((int(start), int(end)) for start, end in intervals if int(end) > int(start) >= 0)
+    merged: list[tuple[int, int]] = []
+    for start, end in normalized:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _subtract_intervals(base: list[tuple[int, int]], excluded: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    excluded_merged = _merge_intervals(excluded)
+    remaining: list[tuple[int, int]] = []
+    for start, end in _merge_intervals(base):
+        cursor = start
+        for ex_start, ex_end in excluded_merged:
+            if ex_end <= cursor:
+                continue
+            if ex_start >= end:
+                break
+            if ex_start > cursor:
+                remaining.append((cursor, min(ex_start, end)))
+            cursor = max(cursor, ex_end)
+            if cursor >= end:
+                break
+        if cursor < end:
+            remaining.append((cursor, end))
+    return remaining
+
+
+def _intervals_overlap(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> bool:
+    return any(start_a < end_b and start_b < end_a for start_a, end_a in a for start_b, end_b in b)
+
+
 class CanvasError(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -38,7 +77,7 @@ class CanvasEngine:
         canvas_id = str(uuid.uuid4())
         graph_data = graph.model_dump(mode="json")
         now = utcnow().isoformat()
-        with self.store._lock, self.store.conn:
+        with self.store._lock, self.store._write_tx():
             self.store.conn.execute(
                 "INSERT INTO canvases(id,task_id,title,current_revision,created_at,updated_at) VALUES (?,?,?,?,?,?)",
                 (canvas_id, task_id, title, 1, now, now),
@@ -46,7 +85,29 @@ class CanvasEngine:
             self._insert_revision(canvas_id, 1, graph_data)
         return self.get_canvas(canvas_id) or {}
 
-    def _insert_revision(self, canvas_id: str, revision: int, graph_data: dict[str, Any]) -> None:
+    def _insert_revision(
+        self, canvas_id: str, revision: int, graph_data: dict[str, Any],
+        previous: dict[str, Any] | None = None,
+    ) -> None:
+        # Autosave can send the original node again without server-generated IDs.
+        prior = {n["id"]: n["data"] for n in (previous or {}).get("nodes", []) if n["type"] == "session"}
+        for node in graph_data["nodes"]:
+            if node["type"] != "session":
+                continue
+            data = node["data"]
+            if data.setdefault("mode", "snapshot") == "live":
+                data.pop("event_ids", None)
+                continue
+            if data.get("event_ids") is not None:
+                continue
+            old = prior.get(node["id"], {})
+            if old.get("session_id") == data["session_id"] and old.get("event_ids") is not None:
+                data["event_ids"] = old["event_ids"]
+            else:
+                data["event_ids"] = [row["id"] for row in self.store.conn.execute(
+                    "SELECT id FROM events WHERE session_id=? ORDER BY sequence_no,timestamp,id",
+                    (data["session_id"],),
+                )]
         graph_hash = stable_hash(graph_data)
         self.store.conn.execute(
             "INSERT INTO canvas_revisions(canvas_id,revision,graph_json,graph_hash) VALUES (?,?,?,?)",
@@ -73,23 +134,40 @@ class CanvasEngine:
                 )
 
     def list_canvases(self, task_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        return self.canvas_page(task_id, limit)["items"]
+
+    def canvas_page(self, task_id: str, limit: int, cursor: str | None = None, *, scope: str = "") -> dict[str, Any]:
+        size = max(1, min(limit, 100))
+        args: list[Any] = [task_id]
+        boundary = ""
+        binding = {"kind": "canvas-list", "task": task_id, "scope": scope}
+        if cursor:
+            try:
+                token = self.store._decode_cursor(cursor)
+                if any(token.get(k) != v for k, v in binding.items()) or not all(
+                    isinstance(token.get(k), str) for k in ("updated_at", "id")
+                ):
+                    raise ValueError
+            except ValueError as exc:
+                raise CanvasError("STALE_CURSOR", "canvas query or authorization changed") from exc
+            boundary = " AND (c.updated_at, c.id) < (?, ?)"
+            args.extend([token["updated_at"], token["id"]])
         with self.store._lock:
             rows = self.store.conn.execute(
-                "SELECT * FROM canvases WHERE task_id=? ORDER BY updated_at DESC LIMIT ?",
-                (task_id, max(1, min(limit, 100))),
+                """SELECT c.*, r.graph_json FROM canvases c JOIN canvas_revisions r
+                   ON r.canvas_id=c.id AND r.revision=c.current_revision WHERE c.task_id=?"""
+                + boundary + " ORDER BY c.updated_at DESC, c.id DESC LIMIT ?", (*args, size + 1)
             ).fetchall()
-        output = []
-        for row in rows:
-            canvas = self.get_canvas(row["id"]) or {}
-            outputs = [
-                {"id": node["id"], "label": node.get("label") or node["id"]}
-                for node in canvas.get("graph", {}).get("nodes", [])
-                if node.get("type") == "context"
-            ]
+        items = []
+        for row in rows[:size]:
             item = dict(row)
-            item["outputs"] = outputs
-            output.append(item)
-        return output
+            nodes = json.loads(item.pop("graph_json"))["nodes"]
+            item["outputs"] = [{"id": n["id"], "label": n.get("label") or n["id"]} for n in nodes if n["type"] == "context"]
+            items.append(item)
+        next_cursor = None
+        if len(rows) > size:
+            next_cursor = self.store._encode_cursor({**binding, "updated_at": items[-1]["updated_at"], "id": items[-1]["id"]})
+        return {"items": items, "has_more": bool(next_cursor), "next_cursor": next_cursor, "warnings": []}
 
     def get_canvas(self, canvas_id: str, revision: int | None = None) -> dict[str, Any] | None:
         with self.store._lock:
@@ -125,8 +203,8 @@ class CanvasEngine:
             raise CanvasError("INVALID_ARGUMENT", "; ".join(errors))
         revision = int(canvas["current_revision"]) + 1
         graph_data = graph.model_dump(mode="json")
-        with self.store._lock, self.store.conn:
-            self._insert_revision(canvas_id, revision, graph_data)
+        with self.store._lock, self.store._write_tx():
+            self._insert_revision(canvas_id, revision, graph_data, canvas["graph"])
             self.store.conn.execute(
                 "UPDATE canvases SET current_revision=?, title=COALESCE(?,title), updated_at=? WHERE id=?",
                 (revision, request.title, utcnow().isoformat(), canvas_id),
@@ -145,6 +223,11 @@ class CanvasEngine:
             node_ids.add(node.id)
             data = node.data or {}
             if node.type == "session":
+                if data.get("mode", "snapshot") not in ("snapshot", "live"):
+                    errors.append(f"invalid session mode on {node.id}")
+                ids = data.get("event_ids")
+                if ids is not None and (not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)):
+                    errors.append(f"invalid session event_ids on {node.id}")
                 session = self.store.get_session(str(data.get("session_id") or ""))
                 if not session:
                     (errors if raise_missing else warnings).append(f"missing session reference on {node.id}")
@@ -258,6 +341,62 @@ class CanvasEngine:
         walk(output_node_id)
         return upstream_nodes, incoming
 
+    def _evidence_excluded(self, source: dict[str, Any], excluded: dict[str, list[tuple[int, int]]]) -> bool:
+        event_id = source.get("event_id")
+        spans = excluded.get(event_id, [])
+        if not spans:
+            return False
+        event = self.store.get_event(event_id)
+        text = str((event or {}).get("content_text") or "")
+        quote = str(source.get("quote") or "")
+        start = source.get("start_offset")
+        if not isinstance(start, int) or text[start:start + len(quote)] != quote:
+            start = text.find(quote)
+        if not quote or start < 0:
+            return True
+        return _intervals_overlap([(start, start + len(quote))], spans)
+
+    def _resolve_node_event_spans(
+        self,
+        node: Any,
+        *,
+        check_hash: bool,
+    ) -> tuple[list[tuple[dict[str, Any], int, int, bool]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Expand a session/excerpt node into (event, start, end, full_event) spans."""
+        data = node.data or {}
+        resolved: list[tuple[dict[str, Any], int, int, bool]] = []
+        invalid: list[dict[str, Any]] = []
+        omitted: list[dict[str, Any]] = []
+        if node.type == "session":
+            events, _coverage = self.store.materialize_session_events(str(data.get("session_id")))
+            selected_ids = set(data.get("event_ids") or [])
+            if data.get("event_ids") is not None:
+                events = [event for event in events if event["id"] in selected_ids]
+            for event in events:
+                text = str(event.get("content_text") or "")
+                resolved.append((event, 0, len(text), True))
+            return resolved, invalid, omitted
+        if node.type != "excerpt":
+            return resolved, invalid, omitted
+        events = self.store.events_by_ids([str(item) for item in data.get("event_ids") or []])
+        ranges = data.get("ranges") or {}
+        for event in events:
+            full_text = str(event.get("content_text") or "")
+            info = ranges.get(event["id"]) if isinstance(ranges, dict) else None
+            start = int((info or {}).get("start", data.get("start_offset", 0)) or 0)
+            raw_end = (info or {}).get("end", data.get("end_offset"))
+            end = len(full_text) if raw_end is None else int(raw_end)
+            start = max(0, min(start, len(full_text)))
+            end = max(start, min(end, len(full_text)))
+            if check_hash:
+                expected_hash = (info or {}).get("hash") or data.get("text_hash")
+                if expected_hash and expected_hash != sha_text(full_text[start:end]):
+                    invalid.append({"node_id": node.id, "event_id": event["id"], "reason": "SOURCE_CHANGED"})
+                    omitted.append({"node_id": node.id, "event_id": event["id"], "reason": "source text hash changed"})
+                    continue
+            resolved.append((event, start, end, start == 0 and end == len(full_text)))
+        return resolved, invalid, omitted
+
     def preview(self, canvas_id: str, revision: int, output_node_id: str) -> dict[str, Any]:
         canvas = self.get_canvas(canvas_id, revision)
         if not canvas:
@@ -283,7 +422,7 @@ class CanvasEngine:
             states[edge.source] = edge.type
             if edge.type == "include":
                 include_votes[edge.source] = True
-                pinned_votes[edge.source] = bool(edge.pinned)
+                pinned_votes[edge.source] = pinned_votes.get(edge.source, False) or edge.pinned
             elif edge.type == "exclude":
                 exclude_votes[edge.source] = True
         changed = True
@@ -300,7 +439,9 @@ class CanvasEngine:
                     elif state == "include" and edge.type == "include":
                         candidate = "include"
                         include_votes[edge.source] = True
-                        pinned_votes[edge.source] = pinned_votes.get(edge.source, False) or bool(edge.pinned)
+                        if (edge.pinned or pinned_votes.get(downstream)) and not pinned_votes.get(edge.source):
+                            pinned_votes[edge.source] = True
+                            changed = True
                     elif edge.type == "reference":
                         candidate = "reference"
                     if candidate == "exclude" and states.get(edge.source) != "exclude":
@@ -312,24 +453,75 @@ class CanvasEngine:
         for node_id, state in list(states.items()):
             if node_id in exclude_votes:
                 states[node_id] = "exclude"
+            elif node_id in include_votes:
+                states[node_id] = "include"
         excluded = [node for node in upstream.values() if states.get(node.id) == "exclude"]
         referenced = [node for node in upstream.values() if states.get(node.id) == "reference"]
         included = [
             node for node in upstream.values()
             if node.type != "context" and states.get(node.id) == "include" and node.id not in exclude_votes
         ]
+        # Resolve fixed ranges first so only the unpinned remainder is deduplicated.
+        order = {node.id: i for i, node in enumerate(graph.nodes)}
+        included.sort(key=lambda node: (not pinned_votes.get(node.id, False), order[node.id]))
         excluded_ids = {node.id for node in excluded}
-        pinned_conflicts = [
-            node.id for node in excluded
-            if pinned_votes.get(node.id) or (edge_by_source.get(node.id) and edge_by_source[node.id].pinned)
-        ]
         warnings: list[str] = []
         omitted: list[dict[str, Any]] = []
         invalid: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
         claims: list[dict[str, Any]] = []
         evidence: list[dict[str, Any]] = []
-        seen_events: set[str] = set()
+
+        # Expand every excluded node into underlying event spans / memory /
+        # artifact ids first, so exclusion wins even when another included node
+        # (e.g. a whole session) pulls in the same underlying data.
+        excluded_event_spans: dict[str, list[tuple[int, int]]] = {}
+        excluded_full_events: set[str] = set()
+        excluded_memory_ids: set[str] = set()
+        excluded_artifact_ids: set[str] = set()
+        for node in excluded:
+            data = node.data or {}
+            if node.type in {"session", "excerpt"}:
+                entries, _invalid, _omitted = self._resolve_node_event_spans(node, check_hash=False)
+                for event, start, end, full_event in entries:
+                    if full_event:
+                        excluded_full_events.add(str(event["id"]))
+                    excluded_event_spans.setdefault(str(event["id"]), []).append((start, end))
+            elif node.type == "memory":
+                memory_id = str(data.get("memory_id") or "")
+                if memory_id:
+                    excluded_memory_ids.add(memory_id)
+            elif node.type == "artifact":
+                artifact_id = str(data.get("artifact_id") or "")
+                if artifact_id:
+                    excluded_artifact_ids.add(artifact_id)
+        excluded_event_spans = {event_id: _merge_intervals(spans) for event_id, spans in excluded_event_spans.items()}
+
+        pinned_conflicts = [
+            node.id for node in excluded
+            if pinned_votes.get(node.id) or (edge_by_source.get(node.id) and edge_by_source[node.id].pinned)
+        ]
+        for node in included:
+            if node.id in pinned_conflicts or not pinned_votes.get(node.id):
+                continue
+            data = node.data or {}
+            conflict = False
+            if node.type in {"session", "excerpt"}:
+                entries, _invalid, _omitted = self._resolve_node_event_spans(node, check_hash=False)
+                conflict = any(
+                    str(event["id"]) in excluded_full_events
+                    or _intervals_overlap([(start, end)], excluded_event_spans.get(str(event["id"]), []))
+                    for event, start, end, _full in entries
+                )
+            elif node.type == "memory":
+                conflict = str(data.get("memory_id") or "") in excluded_memory_ids
+            elif node.type == "artifact":
+                conflict = str(data.get("artifact_id") or "") in excluded_artifact_ids
+            if conflict:
+                pinned_conflicts.append(node.id)
+
+        seen_event_spans: dict[str, list[tuple[int, int]]] = {}
+        seen_empty_events: set[str] = set()
         seen_memories: set[tuple[str, int]] = set()
         fixed_items: list[dict[str, Any]] = []
         normal_items: list[dict[str, Any]] = []
@@ -342,48 +534,83 @@ class CanvasEngine:
                 continue
             data = node.data or {}
             if node.type in {"session", "excerpt"}:
-                events: list[dict[str, Any]] = []
-                if node.type == "session":
-                    events, _coverage = self.store.materialize_session_events(str(data.get("session_id")))
-                    selected_ids = set(data.get("event_ids") or [])
-                    if selected_ids:
-                        events = [event for event in events if event["id"] in selected_ids]
-                else:
-                    events = self.store.events_by_ids([str(item) for item in data.get("event_ids") or []])
-                ranges = data.get("ranges") or {}
-                for event in events:
-                    text = str(event.get("content_text") or "")
-                    if node.type == "excerpt":
-                        info = ranges.get(event["id"]) if isinstance(ranges, dict) else None
-                        start = int((info or {}).get("start", data.get("start_offset", 0)) or 0)
-                        end = int((info or {}).get("end", data.get("end_offset", len(text))) or len(text))
-                        text = text[start:end]
-                        expected_hash = (info or {}).get("hash") or data.get("text_hash")
-                        if expected_hash and expected_hash != sha_text(text):
-                            invalid.append({"node_id": node.id, "event_id": event["id"], "reason": "SOURCE_CHANGED"})
-                            omitted.append({"node_id": node.id, "event_id": event["id"], "reason": "source text hash changed"})
-                            continue
-                    key = f"{event['id']}:{text}"
-                    if key in seen_events:
-                        omitted.append({"node_id": node.id, "event_id": event["id"], "reason": "duplicate excerpt merged"})
+                entries, node_invalid, node_omitted = self._resolve_node_event_spans(node, check_hash=True)
+                invalid.extend(node_invalid)
+                omitted.extend(node_omitted)
+                resolved: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+                for event, start, end, _full in entries:
+                    event_id = str(event["id"])
+                    full_text = str(event.get("content_text") or "")
+                    excluded_spans = excluded_event_spans.get(event_id, [])
+                    partially_excluded = _intervals_overlap([(start, end)], excluded_spans)
+                    if event_id in excluded_full_events:
+                        remaining: list[tuple[int, int]] = []
+                    else:
+                        remaining = _subtract_intervals([(start, end)], excluded_spans)
+                    if not remaining:
+                        if event_id in excluded_full_events or partially_excluded:
+                            omitted.append({"node_id": node.id, "event_id": event_id, "reason": "excluded for this output"})
+                        elif event_id in seen_empty_events:
+                            omitted.append({"node_id": node.id, "event_id": event_id, "reason": "duplicate excerpt merged"})
+                        else:
+                            seen_empty_events.add(event_id)
+                            resolved.append((event, "", {"start_offset": 0, "end_offset": 0, "partial": False}))
                         continue
-                    seen_events.add(key)
+                    if event_id in excluded_full_events or partially_excluded:
+                        omitted.append({"node_id": node.id, "event_id": event_id, "reason": "excluded by event range"})
+                    for slice_start, slice_end in remaining:
+                        fresh = _subtract_intervals(
+                            [(slice_start, slice_end)], seen_event_spans.get(event_id, [])
+                        )
+                        if not fresh:
+                            omitted.append({"node_id": node.id, "event_id": event_id, "reason": "duplicate excerpt merged"})
+                            continue
+                        seen_event_spans[event_id] = _merge_intervals(seen_event_spans.get(event_id, []) + fresh)
+                        for fresh_start, fresh_end in fresh:
+                            text = full_text[fresh_start:fresh_end]
+                            partial = not (fresh_start == 0 and fresh_end == len(full_text))
+                            if partial and not text.strip():
+                                continue
+                            resolved.append(
+                                (event, text, {"start_offset": fresh_start, "end_offset": fresh_end, "partial": partial})
+                            )
+                pinned = bool(pinned_votes.get(node.id))
+                for group_index, group in enumerate(self._merge_event_ranges(resolved)):
+                    group_events = [event for event, _text, _meta in group]
+                    texts = [text for _event, text, _meta in group]
+                    first, last = group_events[0], group_events[-1]
+                    item_id = f"{node.id}:excerpt:{group_index}"
+                    refs: list[str] = []
+                    for event, text, meta in group:
+                        refs.append(f"E{len(evidence)+1}")
+                        entry = {"ref": refs[-1], "type": "event", "item_id": item_id, "session_id": event.get("session_id"), "event_id": event["id"], "node_id": node.id, "quote": text[:500]}
+                        if meta.get("partial"):
+                            entry["start_offset"] = meta["start_offset"]
+                            entry["end_offset"] = meta["end_offset"]
+                        evidence.append(entry)
                     item = {
                         "kind": "excerpt",
+                        "item_id": item_id,
                         "node_id": node.id,
-                        "event_id": event["id"],
-                        "session_id": event.get("session_id"),
-                        "text": text,
-                        "timestamp": event.get("timestamp"),
-                        "actor": event.get("actor"),
-                        "pinned": bool((edge_by_source.get(node.id) or {}).pinned if edge_by_source.get(node.id) else False),
+                        "event_id": first["id"],
+                        "event_ids": [event["id"] for event in group_events],
+                        "event_count": len(group_events),
+                        "session_id": first.get("session_id"),
+                        "text": "\n".join(texts),
+                        "timestamp": last.get("timestamp"),
+                        "actor": first.get("actor"),
+                        "evidence_refs": refs,
+                        "pinned": pinned,
                     }
                     (fixed_items if item["pinned"] else normal_items).append(item)
-                    evidence.append({"ref": f"E{len(evidence)+1}", "type": "event", "session_id": event.get("session_id"), "event_id": event["id"], "node_id": node.id, "quote": text[:500]})
             elif node.type == "memory":
                 from services.core.memory_engine.engine import MemoryEngine
 
-                memory = MemoryEngine(self.store).get_memory(str(data.get("memory_id")))
+                memory_id = str(data.get("memory_id") or "")
+                if memory_id in excluded_memory_ids:
+                    omitted.append({"node_id": node.id, "memory_id": memory_id, "reason": "excluded for this output"})
+                    continue
+                memory = MemoryEngine(self.store).get_memory(memory_id)
                 revision = int(data.get("revision") or 1)
                 if not memory:
                     invalid.append({"node_id": node.id, "reason": "memory missing"})
@@ -402,27 +629,45 @@ class CanvasEngine:
                     if memory.get("conflicts"):
                         conflicts.extend(memory["conflicts"])
                     continue
+                sources = memory.get("evidence") or []
+                if sources and all(self._evidence_excluded(source, excluded_event_spans) for source in sources):
+                    omitted.append({"node_id": node.id, "memory_id": memory_id, "reason": "all memory evidence excluded"})
+                    if pinned_votes.get(node.id):
+                        pinned_conflicts.append(node.id)
+                        warnings.append(f"pinned memory has no remaining evidence: {node.id}")
+                    continue
+                item_id = f"{node.id}:memory:{memory['id']}:{revision}"
                 item = {
                     "kind": "memory",
+                    "item_id": item_id,
                     "node_id": node.id,
                     "memory_id": memory["id"],
                     "memory_revision": revision,
                     "memory_kind": memory["kind"],
                     "text": memory["content"],
-                    "pinned": bool((edge_by_source.get(node.id) or {}).pinned if edge_by_source.get(node.id) else False),
+                    "evidence_refs": [f"E{len(evidence)+1}"],
+                    "pinned": bool(pinned_votes.get(node.id)),
                 }
                 (fixed_items if item["pinned"] else normal_items).append(item)
-                evidence.append({"ref": f"E{len(evidence)+1}", "type": "memory", "memory_id": memory["id"], "revision": revision, "node_id": node.id, "quote": memory["content"]})
+                evidence.append({"ref": item["evidence_refs"][0], "type": "memory", "item_id": item_id, "memory_id": memory["id"], "revision": revision, "node_id": node.id, "quote": memory["content"]})
             elif node.type == "note":
                 text = str(data.get("text") or "").strip()
                 if text:
-                    item = {"kind": "note", "node_id": node.id, "text": text, "pinned": bool((edge_by_source.get(node.id) or {}).pinned if edge_by_source.get(node.id) else False)}
+                    item_id = f"{node.id}:note"
+                    item = {"kind": "note", "item_id": item_id, "node_id": node.id, "text": text, "evidence_refs": [f"E{len(evidence)+1}"], "pinned": bool(pinned_votes.get(node.id))}
                     (fixed_items if item["pinned"] else normal_items).append(item)
-                    evidence.append({"ref": f"E{len(evidence)+1}", "type": "note", "node_id": node.id, "quote": text[:500]})
+                    evidence.append({"ref": item["evidence_refs"][0], "type": "note", "item_id": item_id, "node_id": node.id, "quote": text[:500]})
             elif node.type == "artifact":
+                artifact_id = str(data.get("artifact_id") or "")
+                if artifact_id and artifact_id in excluded_artifact_ids:
+                    omitted.append({"node_id": node.id, "artifact_id": artifact_id, "reason": "excluded for this output"})
+                    continue
                 label = data.get("display_path") or data.get("path") or data.get("artifact_id") or "artifact"
-                normal_items.append({"kind": "artifact", "node_id": node.id, "text": str(label), "pinned": False})
-                evidence.append({"ref": f"E{len(evidence)+1}", "type": "artifact", "node_id": node.id, "artifact_id": data.get("artifact_id"), "quote": str(label)})
+                item_id = f"{node.id}:artifact:{data.get('artifact_id') or label}"
+                ref = f"E{len(evidence)+1}"
+                pinned = bool(pinned_votes.get(node.id))
+                (fixed_items if pinned else normal_items).append({"kind": "artifact", "item_id": item_id, "node_id": node.id, "text": str(label), "evidence_refs": [ref], "pinned": pinned})
+                evidence.append({"ref": ref, "type": "artifact", "item_id": item_id, "node_id": node.id, "artifact_id": data.get("artifact_id"), "quote": str(label)})
         ordered_items = [*fixed_items, *normal_items]
         lines = [
             f"# 上下文交接：{task.get('title')}",
@@ -464,13 +709,68 @@ class CanvasEngine:
             "omitted": omitted,
             "warnings": warnings + [item.get("warning") for item in invalid if item.get("warning")],
             "invalid": invalid,
+            "pinned_conflicts": pinned_conflicts,
             "conflicts": conflicts,
-            "references": [{"node_id": node.id, "type": node.type, "label": node.label} for node in referenced],
+            "references": [
+                {"node_id": node.id, "type": node.type, "label": node.label}
+                for node in referenced
+                if self._reference_survives(node, excluded_ids, excluded_full_events, excluded_event_spans, excluded_memory_ids, excluded_artifact_ids)
+            ],
             "input_hash": stable_hash(input_material),
             "output_node_id": output_node_id,
             "canvas_revision": revision,
         }
         return result
+
+    def _reference_survives(
+        self,
+        node: Any,
+        excluded_ids: set[str],
+        excluded_full_events: set[str],
+        excluded_event_spans: dict[str, list[tuple[int, int]]],
+        excluded_memory_ids: set[str],
+        excluded_artifact_ids: set[str],
+    ) -> bool:
+        if node.id in excluded_ids:
+            return False
+        data = node.data or {}
+        if node.type == "memory":
+            return str(data.get("memory_id") or "") not in excluded_memory_ids
+        if node.type == "artifact":
+            artifact_id = str(data.get("artifact_id") or "")
+            return not artifact_id or artifact_id not in excluded_artifact_ids
+        if node.type in {"session", "excerpt"}:
+            entries, _invalid, _omitted = self._resolve_node_event_spans(node, check_hash=False)
+            for event, start, end, _full in entries:
+                event_id = str(event["id"])
+                if event_id not in excluded_full_events and _subtract_intervals(
+                    [(start, end)], excluded_event_spans.get(event_id, [])
+                ):
+                    return True
+            return False
+        return True
+
+    @staticmethod
+    def _merge_event_ranges(resolved: list[tuple[dict[str, Any], str, dict[str, Any]]]) -> list[list[tuple[dict[str, Any], str, dict[str, Any]]]]:
+        """Group consecutive same-session events into bounded excerpt ranges.
+
+        Merging keeps every event's text and evidence, it only reduces card
+        count; the character cap prevents a long session from collapsing into
+        a single unreadable blob and preserves independent decisions as
+        separate cards once the range grows too large.
+        """
+        groups: list[list[tuple[dict[str, Any], str, dict[str, Any]]]] = []
+        for pair in resolved:
+            event, text, _meta = pair
+            if groups:
+                current = groups[-1]
+                last_event = current[-1][0]
+                joined_chars = sum(len(item_text) for _event, item_text, _m in current) + len(current)
+                if last_event.get("session_id") == event.get("session_id") and joined_chars + len(text) <= MERGED_RANGE_MAX_CHARS:
+                    current.append(pair)
+                    continue
+            groups.append([pair])
+        return groups
 
     def output_summaries(self, canvas_id: str) -> list[dict[str, Any]]:
         canvas = self.get_canvas(canvas_id)

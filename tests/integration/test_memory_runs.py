@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from packages.contracts.events import AgentEvent
 from packages.contracts.memories import MemoryRunRequest, MemorySelection
@@ -6,6 +6,27 @@ from packages.contracts.sessions import AgentSource, SessionInfo
 from packages.contracts.tasks import Task
 from services.core.database.store import SQLiteStore
 from services.core.memory_engine.engine import MemoryEngine
+
+
+class FakeLLM:
+    config = type("Config", (), {"model": "fake-memory"})()
+
+    def __init__(self):
+        self.calls = []
+
+    def complete_json(self, **kwargs):
+        self.calls.append(kwargs)
+        return {
+            "candidates": [
+                {
+                    "kind": "decision",
+                    "scope": "project",
+                    "content": "测试记忆：必须保留离线能力。",
+                    "reason": "fixture",
+                    "evidence": [{"event_id": "unused", "quote": "必须保留离线能力"}],
+                }
+            ]
+        }
 
 
 def seed(tmp_path):
@@ -198,6 +219,188 @@ def test_remote_memory_extraction_validates_model_evidence_and_reuses_successful
     store.close()
 
 
+def test_selection_rejects_invalid_scope_and_bounds(tmp_path):
+    import pytest
+    store, task_id, session_id, project_id = seed(tmp_path)
+    engine = MemoryEngine(store)
+    source_id = store.list_sources()[0]["id"]
+
+    unlinked_same_project = store.upsert_session(
+        SessionInfo(source_id=source_id, source_session_id="unlinked", project_id=project_id)
+    )
+    with pytest.raises(ValueError, match="not linked"):
+        engine.resolve_selections(task_id, [{"session_id": unlinked_same_project}])
+
+    other_project = store.upsert_project("/tmp/other-project", "other")
+    foreign_session = store.upsert_session(
+        SessionInfo(source_id=source_id, source_session_id="foreign", project_id=other_project)
+    )
+    with pytest.raises(ValueError, match="not linked"):
+        engine.resolve_selections(task_id, [{"session_id": foreign_session}])
+    store.link_task_session(task_id, foreign_session)
+    with pytest.raises(ValueError, match="different project"):
+        engine.resolve_selections(task_id, [{"session_id": foreign_session}])
+
+    events = store.materialize_session_events(session_id)[0]
+    with pytest.raises(ValueError, match="start_event_id"):
+        engine.resolve_selections(task_id, [{"session_id": session_id, "start_event_id": "missing-event"}])
+    with pytest.raises(ValueError, match="after its end"):
+        engine.resolve_selections(
+            task_id,
+            [{"session_id": session_id, "start_event_id": events[2]["id"], "end_event_id": events[0]["id"]}],
+        )
+    with pytest.raises(ValueError, match="branch"):
+        engine.resolve_selections(
+            task_id, [{"session_id": session_id, "branch_event_ids": ["ghost-event"]}]
+        )
+
+    manifests = engine.resolve_selections(
+        task_id, [{"session_id": session_id, "start_event_id": events[1]["id"]}]
+    )
+    assert manifests[0]["manifest_version"] == 2
+    assert manifests[0]["event_ids"] == [str(event["id"]) for event in events[1:]]
+    store.close()
+
+
+def test_queued_run_uses_frozen_manifest(tmp_path):
+    import time
+    store, task_id, session_id, _project_id = seed(tmp_path)
+    engine = MemoryEngine(store)
+    manifests = engine.resolve_selections(task_id, [{"session_id": session_id}])
+    store.insert_events(
+        session_id,
+        [
+            AgentEvent(
+                source="pi",
+                source_session_id="s1",
+                sequence_no=99,
+                timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc),
+                type="user.message",
+                actor="user",
+                payload={"content": "决定采用图数据库。"},
+            )
+        ],
+    )
+    run = engine._queue_run(task_id, manifests, "local", None, False)
+    deadline = time.time() + 5
+    while run["status"] in {"queued", "running"} and time.time() < deadline:
+        time.sleep(0.03)
+        run = engine.get_run(run["id"]) or run
+    assert run["status"] == "succeeded"
+    assert run["progress"]["events"] == 3
+    memories = engine.list_memories(task_id=task_id)["items"]
+    assert not any("图数据库" in (item.get("content") or "") for item in memories)
+    store.close()
+
+
+def test_manifest_detects_source_change(tmp_path):
+    import time
+    store, task_id, session_id, _project_id = seed(tmp_path)
+    engine = MemoryEngine(store)
+    manifests = engine.resolve_selections(task_id, [{"session_id": session_id}])
+    event = store.materialize_session_events(session_id)[0][0]
+    with store._lock, store.conn:
+        store.conn.execute(
+            "UPDATE events SET content_text=? WHERE id=?", ("被篡改的内容", event["id"])
+        )
+    run = engine._queue_run(task_id, manifests, "local", None, False)
+    deadline = time.time() + 5
+    while run["status"] in {"queued", "running"} and time.time() < deadline:
+        time.sleep(0.03)
+        run = engine.get_run(run["id"]) or run
+    assert run["status"] == "failed"
+    assert "SOURCE_CHANGED" in (run.get("error") or "")
+    store.close()
+
+
+def test_remote_retry_requires_fixed_manifest(tmp_path):
+    import json
+    import pytest
+    store, task_id, session_id, _project_id = seed(tmp_path)
+    engine = MemoryEngine(store, llm=FakeLLM())
+    with store._lock, store.conn:
+        store.conn.execute(
+            """INSERT INTO memory_runs(id,task_id,selections_json,mode,status,request_id,progress_json,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                "legacy-run",
+                task_id,
+                json.dumps([{"session_id": session_id}]),
+                "remote",
+                "failed",
+                None,
+                "{}",
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+    with pytest.raises(ValueError, match="SOURCE_CHANGED"):
+        engine.retry_run("legacy-run", remote_allowed=True)
+    store.close()
+
+
+def test_remote_run_stops_after_revocation(tmp_path):
+    import time
+    store = SQLiteStore(tmp_path / "amh.db")
+    source_id = store.upsert_source(AgentSource(provider="pi", display_name="Pi", root_path="/tmp/pi"))
+    project_id = store.upsert_project("/tmp/project", "project")
+    session_id = store.upsert_session(
+        SessionInfo(source_id=source_id, source_session_id="s-revoke", project_id=project_id)
+    )
+    rows = [
+        AgentEvent(
+            source="pi",
+            source_session_id="s-revoke",
+            sequence_no=index,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=index),
+            type="user.message",
+            actor="user",
+            payload={"content": f"必须保留离线能力；第 {index:02d} 轮补充约束。" + "细节" * 30},
+        )
+        for index in range(60)
+    ]
+    store.insert_events(session_id, rows)
+    task_id = store.create_task(Task(title="撤权", objective="验证撤权", project_id=project_id))
+    store.link_task_session(task_id, session_id)
+
+    class RevokingLLM:
+        config = type("Config", (), {"model": "fake-revoke"})()
+
+        def __init__(self):
+            self.calls = []
+
+        def complete_json(self, **kwargs):
+            self.calls.append(kwargs)
+            return {"candidates": []}
+
+    llm = RevokingLLM()
+    engine = MemoryEngine(store, llm=llm)
+    revoked = {"value": False}
+    extract_calls = {"count": 0}
+    original_extract = engine._remote_extract_segment
+
+    def revoke_after_first(segment, *, task_id):
+        extract_calls["count"] += 1
+        result = original_extract(segment, task_id=task_id)
+        revoked["value"] = True
+        return result
+
+    engine._remote_extract_segment = revoke_after_first
+    run = engine.create_run(
+        MemoryRunRequest(
+            task_id=task_id,
+            selections=[MemorySelection(session_id=session_id)],
+            mode="remote",
+        ),
+        remote_allowed=lambda: not revoked["value"],
+    )
+    assert run["status"] == "failed"
+    assert "REMOTE_DISABLED" in (run.get("error") or "")
+    assert extract_calls["count"] == 1
+    assert len(llm.calls) == 1
+    store.close()
+
+
 def test_remote_memory_extraction_requires_authorization(tmp_path):
     store, task_id, session_id, _project_id = seed(tmp_path)
     engine = MemoryEngine(store, llm=object())
@@ -239,4 +442,144 @@ def test_memory_confirmation_rejects_quote_not_present_in_source_event(tmp_path)
     import pytest
     with pytest.raises(ValueError, match="evidence"):
         engine.review_memory(memory["id"], action="confirm", expected_revision=1)
+    store.close()
+
+
+def test_memory_run_estimate_resolves_selections_without_queueing(tmp_path):
+    store, task_id, session_id, _project_id = seed(tmp_path)
+    engine = MemoryEngine(store)
+    events, _coverage = store.materialize_session_events(session_id)
+    estimate = engine.estimate_run(
+        MemoryRunRequest(
+            task_id=task_id,
+            selections=[MemorySelection(session_id=session_id, start_event_id=events[1]["id"], end_event_id=events[2]["id"])],
+            mode="local",
+        )
+    )
+    assert estimate["mode"] == "local"
+    assert estimate["totals"]["events"] == 2
+    assert estimate["selections"][0]["event_count"] == 2
+    assert estimate["selections"][0]["est_tokens"] > 0
+    assert estimate["selections"][0]["sample_texts"]
+    with store._lock:
+        runs = store.conn.execute("SELECT COUNT(*) AS n FROM memory_runs").fetchone()["n"]
+    assert runs == 0
+    store.close()
+
+
+def test_memory_run_estimate_selection_snapshot_detects_drift_and_honors_confirmed_scope(tmp_path):
+    import pytest
+
+    from services.core.memory_engine.engine import MemorySelectionError
+
+    store, task_id, session_id, _project_id = seed(tmp_path)
+    store.insert_events(
+        session_id,
+        [
+            AgentEvent(
+                source="pi",
+                source_session_id="s1",
+                sequence_no=3,
+                timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                type="user.message",
+                actor="user",
+                payload={"content": "第四条：继续本地搜索"},
+            )
+        ],
+    )
+    engine = MemoryEngine(store)
+    estimate = engine.estimate_run(
+        MemoryRunRequest(task_id=task_id, selections=[MemorySelection(session_id=session_id)])
+    )
+    assert estimate["selection_id"].startswith("selection_")
+    assert estimate["selection_hash"]
+    assert estimate["event_count"] == 4
+    assert estimate["expires_in"] == 1800
+
+    store.insert_events(
+        session_id,
+        [
+            AgentEvent(
+                source="pi",
+                source_session_id="s1",
+                sequence_no=4,
+                timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc),
+                type="user.message",
+                actor="user",
+                payload={"content": "第五条：预览后新增"},
+            )
+        ],
+    )
+
+    with pytest.raises(MemorySelectionError) as exc:
+        engine.create_run(
+            MemoryRunRequest(
+                task_id=task_id,
+                selections=[MemorySelection(session_id=session_id)],
+                selection_id=estimate["selection_id"],
+                selection_hash=estimate["selection_hash"],
+            )
+        )
+    assert exc.value.code == "SOURCE_CHANGED"
+    assert exc.value.details["preview_event_count"] == 4
+    assert exc.value.details["current_event_count"] == 5
+    assert exc.value.details["can_continue_confirmed"] is True
+
+    confirmed = engine.create_run(
+        MemoryRunRequest(
+            task_id=task_id,
+            selections=[MemorySelection(session_id=session_id)],
+            selection_id=estimate["selection_id"],
+            selection_hash=estimate["selection_hash"],
+            use_confirmed_selection=True,
+        )
+    )
+    assert confirmed["status"] == "succeeded"
+    assert confirmed["progress"]["events"] == 4
+
+    fresh = engine.estimate_run(
+        MemoryRunRequest(task_id=task_id, selections=[MemorySelection(session_id=session_id)])
+    )
+    assert fresh["selection_id"] != estimate["selection_id"]
+    assert fresh["event_count"] == 5
+    rerun = engine.create_run(
+        MemoryRunRequest(
+            task_id=task_id,
+            selections=[MemorySelection(session_id=session_id)],
+            selection_id=fresh["selection_id"],
+            selection_hash=fresh["selection_hash"],
+        )
+    )
+    assert rerun["status"] == "succeeded"
+    assert rerun["progress"]["events"] == 5
+    store.close()
+
+
+def test_completed_run_progress_reports_total_batches(tmp_path):
+    store, task_id, session_id, _project_id = seed(tmp_path)
+    _engine, run = run_extraction(store, task_id, session_id)
+    assert run["status"] == "succeeded"
+    progress = run["progress"]
+    assert progress["total_batches"] >= 1
+    assert progress["batches"] == progress["total_batches"]
+    store.close()
+
+
+def test_changed_selection_cannot_reuse_confirmed_preview(tmp_path):
+    import pytest
+    from services.core.memory_engine.engine import MemorySelectionError
+
+    store, task, session, _ = seed(tmp_path)
+    engine = MemoryEngine(store)
+    request = MemoryRunRequest(task_id=task, mode="remote", selections=[MemorySelection(session_id=session)])
+    preview = engine.estimate_run(request)
+    request.selection_id = preview["selection_id"]
+    request.selection_hash = preview["selection_hash"]
+    request.selections[0].end_event_id = store.session_events(session)[0]["id"]
+    for confirmed in (True, False):
+        request.use_confirmed_selection = confirmed
+        with pytest.raises(MemorySelectionError) as error:
+            engine.start_run(request, remote_allowed=True)
+        assert error.value.code == "SELECTION_CHANGED"
+    assert store.conn.execute("SELECT count(*) FROM memory_runs").fetchone()[0] == 0
     store.close()

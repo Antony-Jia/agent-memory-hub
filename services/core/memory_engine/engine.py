@@ -4,8 +4,10 @@ import hashlib
 import json
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import uuid
-from datetime import datetime, timezone
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from packages.contracts.events import utcnow
@@ -34,6 +36,17 @@ KIND_PATTERNS: dict[str, tuple[str, ...]] = {
 
 class MemoryRunCancelled(Exception):
     pass
+
+
+SELECTION_TTL_SECONDS = 1800
+MAX_SELECTION_CACHE = 100
+
+
+class MemorySelectionError(ValueError):
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
 
 
 DEFAULT_SCOPE = {
@@ -86,6 +99,10 @@ class MemoryEngine:
     def __init__(self, store: SQLiteStore, llm: Any | None = None):
         self.store = store
         self.llm = llm
+        self._workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="amh-memory-run")
+        self._stopping = threading.Event()
+        self._selection_lock = threading.RLock()
+        self._selection_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     def _evidence_rows(self, memory_id: str, revision: int) -> list[dict[str, Any]]:
         with self.store._lock:
@@ -147,7 +164,7 @@ class MemoryEngine:
 
     def _expire_due_memories(self) -> None:
         now = utcnow().isoformat()
-        with self.store._lock, self.store.conn:
+        with self.store._lock, self.store._write_tx():
             self.store.conn.execute(
                 "UPDATE memories SET state='expired', updated_at=? WHERE expires_at IS NOT NULL AND expires_at<=? AND state IN ('candidate','confirmed')",
                 (now, now),
@@ -313,7 +330,7 @@ class MemoryEngine:
         memory_id = str(uuid.uuid4())
         now = utcnow().isoformat()
         normalized = normalize_text(content)
-        with self.store._lock, self.store.conn:
+        with self.store._lock, self.store._write_tx():
             self.store.conn.execute(
                 """INSERT INTO memories(id,scope,scope_id,kind,subject,current_revision,state,expires_at,created_at,updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
@@ -367,7 +384,7 @@ class MemoryEngine:
     ) -> tuple[dict[str, Any], bool]:
         subject = subject_for(kind, content)
         normalized = normalize_text(content)
-        with self.store._lock, self.store.conn:
+        with self.store._lock, self.store._write_tx():
             rows = self.store.conn.execute(
                 """SELECT memories.*, memory_revisions.normalized_content FROM memories
                    JOIN memory_revisions ON memory_revisions.memory_id=memories.id
@@ -424,7 +441,7 @@ class MemoryEngine:
         elif scope not in {"global", "project", "task"}:
             raise ValueError("INVALID_ARGUMENT: unsupported memory scope")
         now = utcnow().isoformat()
-        with self.store._lock, self.store.conn:
+        with self.store._lock, self.store._write_tx():
             if content != memory.get("content"):
                 revision = int(memory["current_revision"]) + 1
                 state = "candidate" if memory["state"] == "confirmed" else memory["state"]
@@ -469,7 +486,7 @@ class MemoryEngine:
             raise ValueError("INVALID_ARGUMENT: memory confirmation requires at least one valid evidence item")
         related_ids = related_ids or []
         now = utcnow().isoformat()
-        with self.store._lock, self.store.conn:
+        with self.store._lock, self.store._write_tx():
             if action == "confirm":
                 self.store.conn.execute("UPDATE memories SET state='confirmed', updated_at=? WHERE id=?", (now, memory_id))
             elif action == "reject":
@@ -547,6 +564,10 @@ class MemoryEngine:
         for row in rows:
             if not self._is_effective_row(row, now_iso):
                 continue
+            # Only user-promoted preferences may live at global scope; other
+            # kinds stay inside their project or task boundary.
+            if row["scope"] == "global" and row["kind"] != "preference":
+                continue
             memory = self._memory_from_row(row)
             if memory.get("conflicts"):
                 continue
@@ -558,24 +579,61 @@ class MemoryEngine:
         return [item for item in candidates if item.get("conflicts")]
 
     def search_memories(self, *, project_id: str, query: str | None = None, task_id: str | None = None, kind: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
-        result = self.list_memories(project_id=project_id, task_id=task_id, kind=kind, state="confirmed", query=query, limit=limit)
-        output = []
-        for item in result["items"]:
-            if item.get("conflicts"):
-                continue
-            output.append(
-                {
-                    "id": item["id"],
-                    "kind": item["kind"],
-                    "scope": item["scope"],
-                    "scope_id": item["scope_id"],
-                    "subject": item["subject"],
-                    "revision": item["current_revision"],
-                    "content": item["content"],
-                    "evidence_count": len(item.get("evidence") or []),
-                }
+        effective = self.search_memories_effective(project_id=project_id, query=query, task_id=task_id, kind=kind)
+        return effective[: max(1, min(int(limit), 100))]
+
+    def search_memories_effective(
+        self,
+        *,
+        project_id: str,
+        query: str | None = None,
+        task_id: str | None = None,
+        kind: str | None = None,
+        max_items: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """Return every currently-effective memory matching the filters.
+
+        Validity (confirmed state, unexpired, conflict-free, in-scope kind) is
+        applied before any pagination so a page of stale entries can never
+        starve valid results.
+        """
+        collected: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while len(collected) < max_items:
+            page = self.list_memories(
+                project_id=project_id,
+                task_id=task_id,
+                kind=kind,
+                state="confirmed",
+                query=query,
+                limit=100,
+                cursor=cursor,
             )
-        return output
+            for item in page["items"]:
+                if item.get("conflicts"):
+                    continue
+                if item.get("expires_at") and str(item["expires_at"]) <= utcnow().isoformat():
+                    continue
+                if item.get("scope") == "global" and item.get("kind") != "preference":
+                    continue
+                collected.append(
+                    {
+                        "id": item["id"],
+                        "kind": item["kind"],
+                        "scope": item["scope"],
+                        "scope_id": item["scope_id"],
+                        "subject": item["subject"],
+                        "revision": item["current_revision"],
+                        "content": item["content"],
+                        "evidence_count": len(item.get("evidence") or []),
+                    }
+                )
+                if len(collected) >= max_items:
+                    break
+            if not page["has_more"] or not page["next_cursor"]:
+                break
+            cursor = page["next_cursor"]
+        return collected
 
     def extract_from_events(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         extracted: list[dict[str, Any]] = []
@@ -614,18 +672,138 @@ class MemoryEngine:
                     break
         return extracted
 
-    def _selection_events(self, selection: dict[str, Any]) -> list[dict[str, Any]]:
-        events, _coverage = self.store.materialize_session_events(selection["session_id"])
-        branch_ids = set(selection.get("branch_event_ids") or [])
+    @staticmethod
+    def _events_hash(events: list[dict[str, Any]]) -> str:
+        digest = hashlib.sha256()
+        for event in events:
+            digest.update(str(event.get("id") or "").encode("utf-8"))
+            digest.update(b"\x00")
+            digest.update(
+                hashlib.sha256(str(event.get("content_text") or "").encode("utf-8")).hexdigest().encode("ascii")
+            )
+            digest.update(b"\n")
+        return digest.hexdigest()
+
+    @staticmethod
+    def _selection_scope_hash(manifest: dict[str, Any]) -> str:
+        material = {
+            key: manifest.get(key)
+            for key in ("session_id", "branch_event_ids", "start_event_id", "end_event_id", "event_ids")
+        }
+        return hashlib.sha256(
+            json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _resolve_selection(self, task: dict[str, Any], selection: dict[str, Any]) -> dict[str, Any]:
+        """Validate one selection and freeze it into an event manifest.
+
+        Every boundary must reference events inside this session; unknown ids,
+        reversed ranges, empty branch matches and cross-project sessions are
+        rejected before anything is queued.
+        """
+        session_id = str(selection.get("session_id") or "")
+        session = self.store.get_session(session_id)
+        if not session:
+            raise ValueError("INVALID_ARGUMENT: selection session not found")
+        with self.store._lock:
+            linked = self.store.conn.execute(
+                "SELECT 1 FROM task_sessions WHERE task_id=? AND session_id=? LIMIT 1",
+                (task["id"], session_id),
+            ).fetchone()
+        if not linked:
+            raise ValueError("INVALID_ARGUMENT: selection session is not linked to the task")
+        if (session.get("project_id") or None) != (task.get("project_id") or None):
+            raise ValueError("INVALID_ARGUMENT: selection session belongs to a different project")
+        events, _coverage = self.store.materialize_session_events(session_id)
+        branch_ids = [str(item) for item in selection.get("branch_event_ids") or [] if str(item)]
         if branch_ids:
-            events = [event for event in events if event.get("id") in branch_ids or event.get("source_event_id") in branch_ids]
+            wanted = set(branch_ids)
+            unknown = {
+                branch_id
+                for branch_id in wanted
+                if not any(
+                    branch_id == str(event.get("id")) or branch_id == str(event.get("source_event_id") or "")
+                    for event in events
+                )
+            }
+            if unknown:
+                raise ValueError(f"INVALID_ARGUMENT: unknown branch event ids: {sorted(unknown)[:5]}")
+            wanted_ids = wanted
+            events = [
+                event
+                for event in events
+                if str(event.get("id")) in wanted_ids or str(event.get("source_event_id") or "") in wanted_ids
+            ]
+            if not events:
+                raise ValueError("INVALID_ARGUMENT: branch selection matched no events")
+        positions = {str(event["id"]): index for index, event in enumerate(events)}
         start_id = selection.get("start_event_id")
         end_id = selection.get("end_event_id")
-        if start_id or end_id:
-            positions = {event["id"]: index for index, event in enumerate(events)}
-            start = positions.get(start_id, 0) if start_id else 0
-            end = positions.get(end_id, len(events) - 1) if end_id else len(events) - 1
-            events = events[start:end + 1]
+        start = positions.get(str(start_id)) if start_id else None
+        end = positions.get(str(end_id)) if end_id else None
+        if start_id and start is None:
+            raise ValueError("INVALID_ARGUMENT: start_event_id is not part of this selection")
+        if end_id and end is None:
+            raise ValueError("INVALID_ARGUMENT: end_event_id is not part of this selection")
+        if start is not None and end is not None and start > end:
+            raise ValueError("INVALID_ARGUMENT: selection start is after its end")
+        lo = start if start is not None else 0
+        hi = end if end is not None else len(events) - 1
+        selected = events[lo : hi + 1] if events else []
+        if not selected:
+            raise ValueError("INVALID_ARGUMENT: selection resolved to no events")
+        return {
+            "manifest_version": 2,
+            "session_id": session_id,
+            "branch_event_ids": branch_ids or None,
+            "start_event_id": str(start_id) if start_id else None,
+            "end_event_id": str(end_id) if end_id else None,
+            "event_ids": [str(event["id"]) for event in selected],
+            "event_count": len(selected),
+            "events_hash": self._events_hash(selected),
+        }
+
+    def resolve_selections(self, task_id: str, selections: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Resolve and validate every selection up front; one bad segment rejects the batch."""
+        task = self.store.get_task(task_id)
+        if not task:
+            raise KeyError("task not found")
+        return [self._resolve_selection(task, selection) for selection in selections or []]
+
+    def _coerce_manifest(self, task: dict[str, Any], selection: dict[str, Any]) -> dict[str, Any]:
+        if (
+            isinstance(selection, dict)
+            and selection.get("manifest_version") == 2
+            and selection.get("event_ids")
+        ):
+            return selection
+        return self._resolve_selection(task, selection)
+
+    def _manifest_events(self, manifest: dict[str, Any], task: dict[str, Any]) -> list[dict[str, Any]]:
+        """Load the frozen event set, verifying scope and content hashes."""
+        session_id = str(manifest.get("session_id") or "")
+        session = self.store.get_session(session_id)
+        with self.store._lock:
+            linked = bool(
+                session
+                and self.store.conn.execute(
+                    "SELECT 1 FROM task_sessions WHERE task_id=? AND session_id=? LIMIT 1",
+                    (task["id"], session_id),
+                ).fetchone()
+            )
+        if (
+            not session
+            or not linked
+            or (session.get("project_id") or None) != (task.get("project_id") or None)
+        ):
+            raise ValueError("SOURCE_CHANGED: selection session ownership changed after the run was queued")
+        event_ids = [str(item) for item in manifest.get("event_ids") or []]
+        events = self.store.events_by_ids(event_ids)
+        if len(events) != len(event_ids) or [str(event["id"]) for event in events] != event_ids:
+            raise ValueError("SOURCE_CHANGED: selection events changed after the run was queued")
+        expected_hash = manifest.get("events_hash")
+        if expected_hash and self._events_hash(events) != expected_hash:
+            raise ValueError("SOURCE_CHANGED: selection content changed after the run was queued")
         return events
 
     def _remote_extract_segment(self, segment: dict[str, Any], *, task_id: str) -> tuple[list[dict[str, Any]], int]:
@@ -708,91 +886,322 @@ class MemoryEngine:
             )
         return accepted, filtered + max(0, len(raw_candidates) - 30)
 
-    def start_run(self, request: MemoryRunRequest, *, remote_allowed: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _remote_ok(remote_allowed: Any) -> bool:
+        return bool(remote_allowed() if callable(remote_allowed) else remote_allowed)
+
+    def _prune_selection_cache(self) -> None:
+        """Drop expired snapshots and cap the cache size; call under _selection_lock."""
+        now = utcnow()
+        expired = [
+            key
+            for key, entry in self._selection_cache.items()
+            if entry.get("expires_at") is not None and entry["expires_at"] <= now
+        ]
+        for key in expired:
+            self._selection_cache.pop(key, None)
+        while len(self._selection_cache) > MAX_SELECTION_CACHE:
+            self._selection_cache.popitem(last=False)
+
+    @staticmethod
+    def _selection_hash(task_id: str, mode: str, manifests: list[dict[str, Any]]) -> str:
+        material = {"task_id": task_id, "mode": mode, "manifests": manifests}
+        return hashlib.sha256(
+            json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _resolve_run_manifests(
+        self,
+        task: dict[str, Any],
+        request: MemoryRunRequest,
+        *,
+        require_confirmed_remote: bool,
+    ) -> list[dict[str, Any]]:
+        """Resolve run manifests, honoring a confirmed selection snapshot.
+
+        When the caller passes ``selection_id`` the run must use the exact
+        previewed manifest; new events that arrived after the preview either
+        abort the submission (SOURCE_CHANGED with a continue-confirmed option)
+        or are ignored when ``use_confirmed_selection`` is set.
+        """
+        if request.selection_id:
+            with self._selection_lock:
+                self._prune_selection_cache()
+                cached = self._selection_cache.get(str(request.selection_id))
+            if not cached:
+                raise MemorySelectionError(
+                    "STALE_SELECTION", "selection preview is missing or expired; please re-preview"
+                )
+            if cached["task_id"] != request.task_id or cached["mode"] != request.mode:
+                raise MemorySelectionError(
+                    "STALE_SELECTION", "selection preview does not match this task or mode"
+                )
+            if request.selection_hash and request.selection_hash != cached["selection_hash"]:
+                raise MemorySelectionError("STALE_SELECTION", "selection_hash does not match preview")
+            # A frozen preview authorizes its original selection only. Even the
+            # continue-confirmed option only handles drift within that selection.
+            submitted = [item.model_dump(mode="json") for item in request.selections]
+            if submitted != cached["raw_selections"]:
+                raise MemorySelectionError("SELECTION_CHANGED", "selection changed; preview the new range before submitting")
+            for manifest in cached["manifests"]:
+                self._manifest_events(manifest, task)
+            current_manifests = self.resolve_selections(request.task_id, cached["raw_selections"])
+            current_hash = self._selection_hash(request.task_id, request.mode, current_manifests)
+            if current_hash != cached["selection_hash"]:
+                if request.use_confirmed_selection:
+                    return cached["manifests"]
+                current_events = sum(
+                    int(manifest.get("event_count") or len(manifest.get("event_ids") or []))
+                    for manifest in current_manifests
+                )
+                raise MemorySelectionError(
+                    "SOURCE_CHANGED",
+                    "selection sources changed after preview; continue with confirmed scope or re-preview",
+                    {
+                        "selection_id": request.selection_id,
+                        "selection_hash": cached["selection_hash"],
+                        "preview_event_count": cached["event_count"],
+                        "current_event_count": current_events,
+                        "added_events": max(0, current_events - int(cached["event_count"])),
+                        "can_continue_confirmed": True,
+                    },
+                )
+            return cached["manifests"]
+        if request.mode == "remote" and require_confirmed_remote:
+            raise MemorySelectionError(
+                "SELECTION_PREVIEW_REQUIRED",
+                "remote memory extraction requires a confirmed selection preview (selection_id)",
+            )
+        return self.resolve_selections(
+            request.task_id, [item.model_dump(mode="json") for item in request.selections]
+        )
+
+    def start_run(
+        self,
+        request: MemoryRunRequest,
+        *,
+        remote_allowed: Any = False,
+        require_confirmed_remote: bool = True,
+    ) -> dict[str, Any]:
         """Queue a memory extraction run without blocking the HTTP caller.
 
-        Workers are daemon threads rather than a process pool because SQLiteStore
+        Workers share a bounded thread pool because SQLiteStore
         owns an already-configured thread-safe connection with explicit locking.
         The durable run row is created before the worker starts, so clients can
         poll a stable ID even if extraction is slow or fails immediately.
+        Selections are fully validated and frozen into event manifests before
+        the run is queued, so later appends cannot leak into this run.
         """
         task = self.store.get_task(request.task_id)
         if not task:
             raise KeyError("task not found")
-        if request.mode == "remote" and not remote_allowed:
+        if request.mode == "remote" and not self._remote_ok(remote_allowed):
             raise PermissionError("REMOTE_DISABLED: remote memory extraction is not allowed for this project or client")
+        manifests = self._resolve_run_manifests(task, request, require_confirmed_remote=require_confirmed_remote)
+        return self._queue_run(request.task_id, manifests, request.mode, request.request_id, remote_allowed)
+
+    def estimate_run(self, request: MemoryRunRequest) -> dict[str, Any]:
+        """Resolve selections and report what a run would send, without queueing it."""
+        task = self.store.get_task(request.task_id)
+        if not task:
+            raise KeyError("task not found")
+        from services.core.context_engine.preview import estimate_tokens
+
+        raw_selections = [item.model_dump(mode="json") for item in request.selections]
+        manifests = self.resolve_selections(request.task_id, raw_selections)
+        selections: list[dict[str, Any]] = []
+        total_events = 0
+        total_chars = 0
+        total_tokens = 0
+        for manifest in manifests:
+            event_ids = [str(item) for item in manifest.get("event_ids") or []]
+            events = self.store.events_by_ids(event_ids)
+            chars = sum(len(str(event.get("content_text") or "")) for event in events)
+            tokens = sum(estimate_tokens(str(event.get("content_text") or "")) for event in events)
+            session = self.store.get_session(str(manifest.get("session_id") or "")) or {}
+            ordered = sorted(events, key=lambda event: str(event.get("timestamp") or ""))
+            samples = [str(event.get("content_text") or "").strip()[:120] for event in ordered if str(event.get("content_text") or "").strip()]
+            selections.append(
+                {
+                    "session_id": manifest.get("session_id"),
+                    "session_title": session.get("title"),
+                    "provider": session.get("provider"),
+                    "event_count": len(events),
+                    "chars": chars,
+                    "est_tokens": tokens,
+                    "start_event_id": manifest.get("start_event_id"),
+                    "end_event_id": manifest.get("end_event_id"),
+                    "branch_event_ids": manifest.get("branch_event_ids"),
+                    "sample_texts": samples[:3],
+                }
+            )
+            total_events += len(events)
+            total_chars += chars
+            total_tokens += tokens
+        selection_id = f"selection_{uuid.uuid4().hex[:16]}"
+        selection_hash = self._selection_hash(request.task_id, request.mode, manifests)
+        expires_at = utcnow() + timedelta(seconds=SELECTION_TTL_SECONDS)
+        with self._selection_lock:
+            self._prune_selection_cache()
+            self._selection_cache[selection_id] = {
+                "selection_id": selection_id,
+                "selection_hash": selection_hash,
+                "task_id": request.task_id,
+                "mode": request.mode,
+                "raw_selections": raw_selections,
+                "manifests": manifests,
+                "event_count": total_events,
+                "estimated_tokens": total_tokens,
+                "expires_at": expires_at,
+            }
+        return {
+            "task_id": request.task_id,
+            "mode": request.mode,
+            "selections": selections,
+            "totals": {"events": total_events, "chars": total_chars, "est_tokens": total_tokens},
+            "selection_id": selection_id,
+            "selection_hash": selection_hash,
+            "event_count": total_events,
+            "estimated_tokens": total_tokens,
+            "expires_in": SELECTION_TTL_SECONDS,
+            "expires_at": expires_at.isoformat(),
+        }
+
+    def shutdown(self) -> None:
+        """Stop between batches and drain workers before the store is closed."""
+        self._stopping.set()
+        self._workers.shutdown(wait=True)
+
+    def _queue_run(
+        self,
+        task_id: str,
+        manifests: list[dict[str, Any]],
+        mode: str,
+        request_id: str | None,
+        remote_allowed: Any,
+    ) -> dict[str, Any]:
         run_id = str(uuid.uuid4())
         now = utcnow().isoformat()
-        selections = [item.model_dump(mode="json") for item in request.selections]
-        with self.store._lock, self.store.conn:
+        with self.store._lock, self.store._write_tx():
             self.store.conn.execute(
                 """INSERT INTO memory_runs(id,task_id,selections_json,mode,status,request_id,progress_json,created_at,updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (run_id, request.task_id, _json(selections), request.mode, "queued", request.request_id, "{}", now, now),
+                (run_id, task_id, _json(manifests), mode, "queued", request_id, "{}", now, now),
             )
 
         def work() -> None:
             try:
-                self.create_run(request, remote_allowed=remote_allowed, run_id=run_id)
+                self._execute_run(run_id, task_id, manifests, mode, remote_allowed)
             except Exception as exc:  # defensive final state for unexpected worker errors
-                with self.store._lock, self.store.conn:
+                with self.store._lock, self.store._write_tx():
                     self.store.conn.execute(
                         "UPDATE memory_runs SET status='failed', progress_json=?, updated_at=? WHERE id=? AND status IN ('queued','running')",
                         (_json({"errors": [str(exc)]}), utcnow().isoformat(), run_id),
                     )
 
-        threading.Thread(target=work, name=f"amh-memory-run-{run_id}", daemon=True).start()
+        try:
+            self._workers.submit(work)
+        except RuntimeError:
+            self.cancel_run(run_id)
+            raise ValueError("STORE_BUSY: memory workers are shutting down")
         return self.get_run(run_id) or {"id": run_id, "status": "queued", "progress": {}}
 
-    def create_run(self, request: MemoryRunRequest, *, remote_allowed: bool = False, run_id: str | None = None) -> dict[str, Any]:
+    def create_run(
+        self,
+        request: MemoryRunRequest,
+        *,
+        remote_allowed: Any = False,
+        run_id: str | None = None,
+        require_confirmed_remote: bool = False,
+    ) -> dict[str, Any]:
         task = self.store.get_task(request.task_id)
         if not task:
             raise KeyError("task not found")
-        if request.mode == "remote" and not remote_allowed:
+        if request.mode == "remote" and not self._remote_ok(remote_allowed):
             raise PermissionError("REMOTE_DISABLED: remote memory extraction is not allowed for this project or client")
+        manifests = self._resolve_run_manifests(task, request, require_confirmed_remote=require_confirmed_remote)
         run_id = run_id or str(uuid.uuid4())
         now = utcnow().isoformat()
-        selections = [item.model_dump(mode="json") for item in request.selections]
-        with self.store._lock, self.store.conn:
+        with self.store._lock, self.store._write_tx():
             existing = self.store.conn.execute("SELECT id,status FROM memory_runs WHERE id=?", (run_id,)).fetchone()
             if existing and existing["status"] == "cancelled":
                 return self.get_run(run_id) or {"id": run_id, "status": "cancelled", "progress": {}}
             if existing:
                 self.store.conn.execute(
-                    "UPDATE memory_runs SET status='running', progress_json='{}', updated_at=? WHERE id=?",
-                    (now, run_id),
+                    "UPDATE memory_runs SET status='running', selections_json=?, progress_json='{}', updated_at=? WHERE id=?",
+                    (_json(manifests), now, run_id),
                 )
             else:
                 self.store.conn.execute(
                     """INSERT INTO memory_runs(id,task_id,selections_json,mode,status,request_id,progress_json,created_at,updated_at)
                        VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (run_id, request.task_id, _json(selections), request.mode, "running", request.request_id, "{}", now, now),
+                    (run_id, request.task_id, _json(manifests), request.mode, "running", request.request_id, "{}", now, now),
                 )
-        stats = {"batches": 0, "reused_batches": 0, "events": 0, "candidates": 0, "new_memories": 0, "filtered": 0}
+        return self._execute_run(run_id, request.task_id, manifests, request.mode, remote_allowed)
+
+    def _execute_run(
+        self,
+        run_id: str,
+        task_id: str,
+        manifests: list[dict[str, Any]],
+        mode: str,
+        remote_allowed: Any,
+    ) -> dict[str, Any]:
+        task = self.store.get_task(task_id) or {}
+        with self.store._lock, self.store._write_tx():
+            row = self.store.conn.execute("SELECT status FROM memory_runs WHERE id=?", (run_id,)).fetchone()
+            if row and row["status"] in {"queued", "running"}:
+                self.store.conn.execute(
+                    "UPDATE memory_runs SET status='running', updated_at=? WHERE id=?",
+                    (utcnow().isoformat(), run_id),
+                )
+        stats = {"batches": 0, "total_batches": 0, "reused_batches": 0, "events": 0, "candidates": 0, "new_memories": 0, "filtered": 0}
         errors: list[str] = []
         try:
-            for selection in selections:
+            for manifest in manifests:
                 current_run = self.get_run(run_id)
-                if current_run and current_run.get("status") == "cancelled":
+                if self._stopping.is_set() or (current_run and current_run.get("status") == "cancelled"):
                     raise MemoryRunCancelled()
-                events = self._selection_events(selection)
+                if mode == "remote" and not self._remote_ok(remote_allowed):
+                    raise PermissionError("REMOTE_DISABLED: remote authorization was revoked during the run")
+                manifest = self._coerce_manifest(task, manifest)
+                events = self._manifest_events(manifest, task)
                 stats["events"] += len(events)
                 segments, coverage = segment_events(events)
                 stats["filtered"] += coverage.get("filtered_events", 0)
+                stats["total_batches"] += len(segments)
+                with self.store._lock, self.store._write_tx():
+                    self.store.conn.execute(
+                        "UPDATE memory_runs SET progress_json=?, updated_at=? WHERE id=? AND status IN ('queued','running')",
+                        (_json(stats), utcnow().isoformat(), run_id),
+                    )
                 for index, segment in enumerate(segments):
                     current_run = self.get_run(run_id)
-                    if current_run and current_run.get("status") == "cancelled":
+                    if self._stopping.is_set() or (current_run and current_run.get("status") == "cancelled"):
                         raise MemoryRunCancelled()
-                    fingerprint_model = getattr(getattr(self.llm, "config", None), "model", request.mode) if request.mode == "remote" else "local-rules"
-                    fingerprint = batch_fingerprint(segment, model=fingerprint_model, prompt_version="memory-rules-v1")
+                    if mode == "remote" and not self._remote_ok(remote_allowed):
+                        raise PermissionError("REMOTE_DISABLED: remote authorization was revoked during the run")
+                    fingerprint_model = getattr(getattr(self.llm, "config", None), "model", mode) if mode == "remote" else "local-rules"
+                    fingerprint = batch_fingerprint(
+                        segment,
+                        model=fingerprint_model,
+                        prompt_version="memory-rules-v1",
+                        scope={
+                            "task_id": task_id,
+                            "project_id": task.get("project_id"),
+                            "mode": mode,
+                            "authorized": self._remote_ok(remote_allowed) if mode == "remote" else None,
+                            "selection": self._selection_scope_hash(manifest),
+                        },
+                    )
                     stats["batches"] += 1
-                    with self.store._lock, self.store.conn:
+                    with self.store._lock, self.store._write_tx():
                         reused = self.store.conn.execute(
                             """SELECT memory_batches.result_json FROM memory_batches
                                JOIN memory_runs ON memory_runs.id=memory_batches.run_id
                                WHERE memory_batches.fingerprint=? AND memory_batches.status='succeeded'
                                AND memory_runs.task_id=? ORDER BY memory_batches.created_at DESC LIMIT 1""",
-                            (fingerprint, request.task_id),
+                            (fingerprint, task_id),
                         ).fetchone()
                     if reused:
                         batch_result = json.loads(reused["result_json"] or "{}")
@@ -801,11 +1210,11 @@ class MemoryEngine:
                     else:
                         batch_status = "succeeded"
                         try:
-                            if request.mode == "remote":
+                            if mode == "remote":
                                 try:
-                                    extracted, invalid_count = self._remote_extract_segment(segment, task_id=request.task_id)
+                                    extracted, invalid_count = self._remote_extract_segment(segment, task_id=task_id)
                                 except Exception:
-                                    extracted, invalid_count = self._remote_extract_segment(segment, task_id=request.task_id)
+                                    extracted, invalid_count = self._remote_extract_segment(segment, task_id=task_id)
                             else:
                                 extracted = self.extract_from_events([item["event"] for item in segment["events"]])
                                 invalid_count = 0
@@ -820,7 +1229,7 @@ class MemoryEngine:
                     candidate_count = 0
                     for candidate in batch_result.get("candidates", []):
                         scope = DEFAULT_SCOPE.get(candidate["kind"], "task")
-                        scope_id = task.get("project_id") if scope == "project" and task.get("project_id") else request.task_id if scope == "task" else task.get("project_id") or request.task_id
+                        scope_id = task.get("project_id") if scope == "project" and task.get("project_id") else task_id if scope == "task" else task.get("project_id") or task_id
                         memory, created = self.add_candidate(
                             scope=scope,
                             scope_id=scope_id,
@@ -828,7 +1237,7 @@ class MemoryEngine:
                             content=candidate["content"],
                             reason=candidate.get("reason"),
                             evidence=candidate.get("evidence") or [],
-                            origin="model" if request.mode == "remote" else "local-rules",
+                            origin="model" if mode == "remote" else "local-rules",
                         )
                         candidate_count += 1
                         created_in_batch += int(created)
@@ -836,7 +1245,7 @@ class MemoryEngine:
                     stats["filtered"] += int(batch_result.get("invalid_candidates") or 0)
                     stats["new_memories"] += created_in_batch
                     batch_result = {**batch_result, "candidate_count": candidate_count, "new_memories": created_in_batch}
-                    with self.store._lock, self.store.conn:
+                    with self.store._lock, self.store._write_tx():
                         self.store.conn.execute(
                             """INSERT OR REPLACE INTO memory_batches
                                (id,run_id,batch_index,fingerprint,status,events_count,filtered_count,result_json,created_at,updated_at)
@@ -844,15 +1253,19 @@ class MemoryEngine:
                             (
                                 str(uuid.uuid4()),
                                 run_id,
-                                index,
+                                stats["batches"],
                                 fingerprint,
                                 batch_status,
                                 len(segment["events"]),
                                 0,
                                 _json(batch_result),
-                                now,
+                                utcnow().isoformat(),
                                 utcnow().isoformat(),
                             ),
+                        )
+                        self.store.conn.execute(
+                            "UPDATE memory_runs SET progress_json=?, updated_at=? WHERE id=? AND status IN ('queued','running')",
+                            (_json(stats), utcnow().isoformat(), run_id),
                         )
             failed_batches = sum(1 for batch in (self.get_run(run_id) or {}).get("batches", []) if batch.get("status") == "failed")
             if errors and failed_batches >= max(1, stats["batches"]):
@@ -867,7 +1280,7 @@ class MemoryEngine:
             status = "failed"
             errors.append(str(exc))
         finished = utcnow().isoformat()
-        with self.store._lock, self.store.conn:
+        with self.store._lock, self.store._write_tx():
             self.store.conn.execute(
                 "UPDATE memory_runs SET status=?, progress_json=?, error=?, updated_at=?, completed_at=? WHERE id=?",
                 (status, _json(stats), "; ".join(errors) or None, finished, finished, run_id),
@@ -898,17 +1311,25 @@ class MemoryEngine:
         if not run:
             raise KeyError("memory run not found")
         if run["status"] in {"queued", "running"}:
-            with self.store._lock, self.store.conn:
+            with self.store._lock, self.store._write_tx():
                 self.store.conn.execute(
                     "UPDATE memory_runs SET status='cancelled', updated_at=?, completed_at=? WHERE id=?",
                     (utcnow().isoformat(), utcnow().isoformat(), run_id),
                 )
         return self.get_run(run_id) or {}
 
-    def retry_run(self, run_id: str, *, remote_allowed: bool = False) -> dict[str, Any]:
+    def retry_run(self, run_id: str, *, remote_allowed: Any = False) -> dict[str, Any]:
         run = self.get_run(run_id)
         if not run:
             raise KeyError("memory run not found")
-        selections = run.get("selections") or []
-        request = MemoryRunRequest(task_id=run["task_id"], selections=selections, mode=run["mode"], request_id=None)
-        return self.start_run(request, remote_allowed=remote_allowed)
+        manifests = run.get("selections") or []
+        if run["mode"] == "remote" and any(
+            not (isinstance(item, dict) and item.get("manifest_version") == 2 and item.get("event_ids"))
+            for item in manifests
+        ):
+            raise ValueError(
+                "SOURCE_CHANGED: legacy run lacks a fixed selection manifest; remote retry must start a new run"
+            )
+        if run["mode"] == "remote" and not self._remote_ok(remote_allowed):
+            raise PermissionError("REMOTE_DISABLED: remote memory extraction is not allowed for this project or client")
+        return self._queue_run(run["task_id"], manifests, run["mode"], None, remote_allowed)

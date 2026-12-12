@@ -1,0 +1,23 @@
+{
+  "id": "revision-branch-duplicates",
+  "title": "多次修改、分支分歧、跨会话重复与超长工具输出",
+  "suite": "memory-local",
+  "description": "同一决定多次修改、Pi 分支分歧、跨会话重复结论、超长工具输出都不应导致提取崩溃或丢失最新结论。",
+  "sessions": [
+    {"key": "s1", "provider": "pi", "title": "主分支会话"},
+    {"key": "s2", "provider": "pi", "title": "分支会话"}
+  ],
+  "events": [
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 0, "content": "决定采用方案 A 作为同步策略。"},
+    {"session": "s1", "actor": "assistant", "type": "tool.result", "minute": 1, "content": "TOOL_OUTPUT_BEGIN log line with stack trace and repeated noise\n", "repeat": 4000},
+    {"session": "s1", "actor": "user", "type": "user.message", "minute": 10, "content": "取消方案 A，改为方案 B，必须保留断点续传。"},
+    {"session": "s2", "actor": "user", "type": "user.message", "minute": 0, "content": "决定采用方案 A 作为同步策略。"},
+    {"session": "s2", "actor": "user", "type": "user.message", "minute": 8, "content": "改为方案 C，只在测试环境使用。"}
+  ],
+  "task": {"title": "同步策略", "objective": "确定同步方案", "link_sessions": ["s1", "s2"]},
+  "selections": [{"session": "s1"}, {"session": "s2"}],
+  "expect": {
+    "memories_include": ["方案 B", "方案 C", "断点续传"],
+    "max_memories": 30
+  }
+}

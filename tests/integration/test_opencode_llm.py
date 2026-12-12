@@ -13,6 +13,8 @@ from services.core.llm import OpenCodeClient, OpenCodeConfig, OpenCodeError
 def seed_task(tmp_path):
     store = SQLiteStore(tmp_path / "amh.db")
     source_id = store.upsert_source(AgentSource(provider="pi", display_name="Pi", root_path="/tmp/pi"))
+    project_id = store.upsert_project("/tmp/opencode-project", "opencode-project")
+    store.set_setting("project_policies", {project_id: {"allow_remote": True}})
     session_id = store.upsert_session(SessionInfo(source_id=source_id, source_session_id="s1", title="实现 HR SQL Agent"))
     store.insert_events(
         session_id,
@@ -27,7 +29,7 @@ def seed_task(tmp_path):
             )
         ],
     )
-    task_id = store.create_task(Task(title="HR SQL Agent", objective="实现自然语言到 SQL"))
+    task_id = store.create_task(Task(title="HR SQL Agent", objective="实现自然语言到 SQL", project_id=project_id))
     store.link_task_session(task_id, session_id)
     return store, task_id
 

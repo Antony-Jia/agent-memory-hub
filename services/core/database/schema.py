@@ -1,8 +1,8 @@
-# Version 1 is the original v0.1 schema below. Versions 2-5 live as SQL
+# Version 1 is the original v0.1 schema below. Versions 2-6 live as SQL
 # resources in services/core/database/migrations and are applied in order by
 # SQLiteStore. Keep the database schema version independent from handoff
 # package versions.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;

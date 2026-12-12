@@ -13,6 +13,7 @@ from packages.contracts.handoffs import ContextPackage, HandoffRecord
 from services.core.context_engine.segmentation import segment_events
 from services.core.database.store import SQLiteStore, default_data_dir
 from services.core.llm import OpenCodeClient, OpenCodeError
+from services.core.llm.policy import remote_denial
 
 COMPLETED_PATTERNS = ("完成", "已实现", "fixed", "completed", "done", "实现")
 PENDING_PATTERNS = ("待", "还需要", "未完成", "todo", "next", "remaining", "下一步")
@@ -241,20 +242,40 @@ class ContextEngine:
         self.store = store
         self.llm = llm if llm is not None else (OpenCodeClient.from_env() if load_llm_from_env else None)
         self.env_llm_enabled = _env_enabled("AMH_OPENCODE_ENABLED", default=True)
-        self.use_llm = self.env_llm_enabled if use_llm is None else use_llm
+        # Remote processing is opt-in per request. The constructor flag only
+        # sets the engine-level default for callers that omit ``use_llm``; it
+        # never infers user intent from the environment.
+        self.use_llm = bool(use_llm)
 
     def llm_status(self) -> dict[str, Any]:
         return {
             "provider": "opencode",
             "configured": self.llm is not None,
-            "enabled": self.llm is not None and self.env_llm_enabled and self.use_llm,
+            "enabled": self.llm is not None and self.env_llm_enabled,
             "model": self.llm.config.model if self.llm else None,
             "base_url": self.llm.config.base_url if self.llm else None,
         }
 
-    def _should_use_llm(self, use_llm: bool | None) -> bool:
-        requested = self.use_llm if use_llm is None else use_llm
-        return self.llm is not None and self.env_llm_enabled and requested
+    def remote_denial_for_task(
+        self,
+        task: dict[str, Any],
+        *,
+        instance_allowed: bool | None = None,
+        source_project_ids: Any = (),
+    ) -> str | None:
+        return remote_denial(self.store, task, instance_allowed=instance_allowed, source_project_ids=source_project_ids)
+
+    def _remote_requested(self, use_llm: bool | None) -> bool:
+        return self.use_llm if use_llm is None else bool(use_llm)
+
+    def _should_use_llm(self, use_llm: bool | None, task: dict[str, Any] | None = None, source_project_ids: Any = ()) -> bool:
+        if not self._remote_requested(use_llm):
+            return False
+        if task is not None:
+            denial = self.remote_denial_for_task(task, source_project_ids=source_project_ids)
+            if denial:
+                raise PermissionError(denial)
+        return self.llm is not None and self.env_llm_enabled
 
     def _llm_sections(
         self,
@@ -377,7 +398,13 @@ class ContextEngine:
         artifacts = _artifact_refs(all_events)
         generation = {"extractor": "local-rules", "segmenter": "turn-aware-v1"}
         llm_sections: dict[str, Any] | None = None
-        if self._should_use_llm(use_llm):
+        source_project_ids: list[str | None] = []
+        if self._remote_requested(use_llm):
+            source_project_ids = [
+                (self.store.get_session(session["session_id"]) or {}).get("project_id")
+                for session in source_sessions
+            ]
+        if self._should_use_llm(use_llm, task=task, source_project_ids=source_project_ids):
             llm_sections = self._llm_sections(task_id=task_id, task=task, events=all_events)
             if llm_sections:
                 generation = {
@@ -493,6 +520,9 @@ class ContextEngine:
         use_llm: bool | None = None,
         *,
         kind: str = "manual",
+        request_operation: str | None = None,
+        request_id: str | None = None,
+        request_input_hash: str | None = None,
     ) -> HandoffRecord:
         package = self.build_package(task_id, use_llm=use_llm)
         markdown = self.to_markdown(package)
@@ -514,20 +544,21 @@ class ContextEngine:
             content_json=payload,
             content_markdown=markdown,
         )
-        record.id = self.store.create_handoff(record, kind=kind)
         content_hash = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
         input_hash = hashlib.sha256(
             json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
-        self.store.attach_handoff_input(
-            record.id,
-            canvas_id=None,
-            canvas_revision=None,
-            output_node_id=None,
+        saved = self.store.commit_handoff_atomic(
+            record,
+            kind=kind,
             parent_handoff_id=parent_handoff_id,
             input_hash=input_hash,
             content_hash=content_hash,
+            request_operation=request_operation,
+            request_id=request_id,
+            request_input_hash=request_input_hash,
         )
+        record.id = str(saved["id"])
         return record
 
     def to_markdown(self, package: ContextPackage) -> str:
