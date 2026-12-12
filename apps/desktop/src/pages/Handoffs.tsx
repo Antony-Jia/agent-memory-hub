@@ -1,0 +1,125 @@
+import { useEffect, useState } from 'react'
+import { api } from '../api/client'
+import { EmptyState, PageHeader } from '../components/Layout'
+import { ProviderBadge, providerClass } from '../components/ProviderBadge'
+import { formatDateTime } from '../utils'
+
+export function Handoffs() {
+  const [items, setItems] = useState<any[]>([])
+  const [selected, setSelected] = useState<any>()
+  const [compareA, setCompareA] = useState('')
+  const [compareB, setCompareB] = useState('')
+  const [diff, setDiff] = useState('')
+  const [exports, setExports] = useState<any>()
+  const [tasks, setTasks] = useState<any[]>([])
+  const [taskId, setTaskId] = useState('')
+  const [kind, setKind] = useState('')
+  const [outputNodeId, setOutputNodeId] = useState('')
+  const [comparison, setComparison] = useState<any>()
+  async function refresh() {
+    const rows = await api.handoffs({ task_id: taskId || undefined, kind: kind || undefined, output_node_id: outputNodeId || undefined })
+    setItems(rows)
+  }
+  useEffect(() => {
+    api.tasks().then(setTasks).catch(console.error)
+    refresh().catch(console.error)
+  }, [])
+  useEffect(() => { refresh().catch(console.error) }, [taskId, kind])
+  async function copyPrompt(id: string) {
+    const text = await api.handoffPrompt(id)
+    await navigator.clipboard.writeText(text)
+    alert('交接 Prompt 已复制')
+  }
+  async function exportSelected(id: string) {
+    setExports(await api.exportHandoff(id))
+  }
+  async function compare() {
+    if (!compareA || !compareB || compareA === compareB) return
+    const result = await api.compareHandoffs(compareA, compareB)
+    setDiff(result.diff)
+    setComparison(result)
+  }
+  return (
+    <div>
+      <PageHeader
+        eyebrow="Context Handoff"
+        title="上下文交接"
+        subtitle="查看、复制、导出和对比上下文快照，让任务可以跨 Agent 延续。"
+      />
+      <div className="card filter-panel">
+        <select value={taskId} onChange={(event) => setTaskId(event.target.value)}>
+          <option value="">全部任务</option>
+          {tasks.map((task) => <option key={task.id} value={task.id}>{task.title}</option>)}
+        </select>
+        <select value={kind} onChange={(event) => setKind(event.target.value)}>
+          <option value="">全部快照类型</option>
+          <option value="manual">manual</option>
+          <option value="periodic">periodic</option>
+          <option value="shutdown">shutdown</option>
+          <option value="legacy">legacy</option>
+        </select>
+        <input placeholder="输出节点 ID（可选）" value={outputNodeId} onChange={(event) => setOutputNodeId(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && refresh()} />
+        <button className="secondary" onClick={refresh}>筛选</button>
+      </div>
+      <div className="card filter-panel compare-panel">
+        <select value={compareA} onChange={(event) => setCompareA(event.target.value)}><option value="">快照 A</option>{items.map((item) => <option key={item.id} value={item.id}>{item.created_at} / {item.content_json?.task?.title}</option>)}</select>
+        <select value={compareB} onChange={(event) => setCompareB(event.target.value)}><option value="">快照 B</option>{items.map((item) => <option key={item.id} value={item.id}>{item.created_at} / {item.content_json?.task?.title}</option>)}</select>
+        <button className="secondary" onClick={compare}>对比快照</button>
+      </div>
+      {diff && (
+        <section className="card section-card">
+          <div className="section-heading"><div><h2>快照差异</h2><p>两个上下文快照之间的 Markdown diff</p></div></div>
+          <div className="section-body">
+            {comparison?.v1_evidence_missing && <p className="settings-note">至少一个旧 v1 快照缺少逐条证据；以下比较仅基于正文和可用字段。</p>}
+            {comparison && (
+              <div className="compare-summary">
+                <div><strong>新增决定</strong>{(comparison.decisions?.added ?? []).map((item: string) => <span key={item}>{item}</span>)}</div>
+                <div><strong>移除决定</strong>{(comparison.decisions?.removed ?? []).map((item: string) => <span key={item}>{item}</span>)}</div>
+                <div><strong>预算</strong><span>{comparison.budget?.a?.actual_tokens ?? '—'} → {comparison.budget?.b?.actual_tokens ?? '—'}</span></div>
+              </div>
+            )}
+            <pre className="markdown">{diff || '无差异'}</pre>
+          </div>
+        </section>
+      )}
+      <div className="split">
+        <div className="card list">
+          {items.length === 0 && <EmptyState text="尚未生成上下文快照。" />}
+          {items.map((item) => {
+            const provider = item.content_json?.source_sessions?.[0]?.provider || item.target_agent
+            return (
+              <button className={`row clickable handoff-list-row provider-row ${providerClass(provider, 'provider-row')} ${selected?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => { setSelected(item); setExports(undefined) }}>
+                <ProviderBadge value={provider} />
+                <div className="row-main">
+                  <strong>{item.content_json?.task?.title || '未命名交接快照'}</strong>
+                  <span className="row-subtitle">{item.kind || 'legacy'} · v{item.package_version || 1} · {item.target_agent ? `目标：${item.target_agent}` : '未指定目标 Agent'}</span>
+                </div>
+                <span className="row-meta">{formatDateTime(item.created_at)}</span>
+              </button>
+            )
+          })}
+        </div>
+        <div className="card detail">
+          {!selected && <EmptyState text="选择快照查看 Markdown，支持一键复制和导出。" />}
+          {selected && (
+            <>
+              <div className="toolbar">
+                <button onClick={() => copyPrompt(selected.id)}>复制交接 Prompt</button>
+                <button className="secondary" onClick={() => exportSelected(selected.id)}>导出 JSON/Markdown</button>
+              </div>
+              {exports && <div className="export-paths">JSON：{exports.json}<br />Markdown：{exports.markdown}</div>}
+              {(selected.content_json?.source_sessions ?? []).filter((session: any) => session.resume_command).map((session: any) => (
+                <div className={`row provider-row ${providerClass(session.provider, 'provider-row')}`} key={session.session_id}>
+                  <ProviderBadge value={session.provider} />
+                  <div className="row-main"><strong>{session.provider} 原生恢复命令</strong><span className="row-subtitle">{session.resume_command}</span></div>
+                  <button className="secondary" onClick={() => navigator.clipboard.writeText(session.resume_command)}>复制命令</button>
+                </div>
+              ))}
+              <pre className="markdown handoff-markdown">{selected.content_markdown}</pre>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

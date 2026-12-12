@@ -1,0 +1,3 @@
+{"hookEventName":"SessionStart","conversationId":"conv-1","cwd":"/tmp/project-gamma","transcriptPath":"/tmp/transcript.jsonl","modelName":"gemini","timestamp":"2026-12-09T12:00:00Z"}
+{"hookEventName":"PostToolUse","conversationId":"conv-1","cwd":"/tmp/project-gamma","toolCall":{"id":"t1","name":"run_command","args":{"CommandLine":"npm test"}},"stepIdx":1,"error":"","timestamp":"2026-12-09T12:00:01Z"}
+{"hookEventName":"PostInvocation","conversationId":"conv-1","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10},"timestamp":"2026-12-09T12:00:02Z"}

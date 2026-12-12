@@ -1,0 +1,6 @@
+{"id":"s1","type":"session","timestamp":"2026-12-09T10:00:00Z","cwd":"/tmp/project-alpha","model":"pi-1"}
+{"id":"e1","parentId":"s1","type":"message","timestamp":"2026-12-09T10:00:01Z","message":{"role":"user","content":"实现数据库查询模块。不要上传密钥。"},"cwd":"/tmp/project-alpha"}
+{"id":"e2","parentId":"e1","type":"message","timestamp":"2026-12-09T10:00:02Z","message":{"role":"assistant","content":"我会先检查结构。","tool_calls":[{"id":"call1","function":{"name":"run_command","arguments":"{\"cmd\":\"ls\"}"}}]},"cwd":"/tmp/project-alpha"}
+{"id":"e3","parentId":"e2","type":"message","timestamp":"2026-12-09T10:00:03Z","message":{"role":"tool","tool_call_id":"call1","name":"run_command","content":"ok"}}
+{"id":"e4","parentId":"e3","type":"usage","timestamp":"2026-12-09T10:00:04Z","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15},"model":"pi-1"}
+{"id":"e5","parentId":"e4","type":"compaction","timestamp":"2026-12-09T10:00:05Z","message":{"summary":"压缩上下文"}}

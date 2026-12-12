@@ -1,0 +1,31 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Tauri
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+
+# Local runtime data
+*.db
+*.db-shm
+*.db-wal
+.env
+.DS_Store
+
+# Generated schemas can be large; keep the directory but not generated output by default
+schemas/codex/*
+!schemas/codex/.gitkeep
+
+# Generated release/sidecar artifacts
+apps/desktop/src-tauri/resources/amh-api
+apps/desktop/src-tauri/gen/schemas/
+
+# Accidental local shell output
+=75
