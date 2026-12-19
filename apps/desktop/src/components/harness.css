@@ -1,0 +1,23 @@
+dialog.harness {
+  margin: auto; width: min(720px, 92vw); max-height: 92vh; overflow: auto;
+  color: var(--text); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 14px; padding: 20px; box-shadow: 0 20px 80px #0005;
+}
+.harness::backdrop { background: #09091299; }
+.harness[open] { display: flex; flex-direction: column; gap: 14px; }
+.harness[data-terminal=true] { width: 95vw; height: 92vh; }
+.harness header, .harness footer, .harness-row { display: flex; align-items: center; gap: 10px; }
+.harness header strong { flex: 1; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.harness footer { justify-content: flex-end; }
+.harness-form, .harness-form label { display: grid; gap: 12px; }
+.harness-form label { gap: 5px; font-weight: 500; }
+.harness-row label:last-child { flex: 1; }
+.harness-form textarea { width: 100%; height: 72px; padding: 10px; line-height: 1.6; resize: vertical; }
+.harness-form textarea.harness-context { height: clamp(130px, 25vh, 300px); }
+.harness-form pre { max-height: 170px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.harness-path, .harness-notice { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.harness-notice { color: var(--accent); }
+.harness-terminal { flex: 1; min-height: 180px; padding: 8px; background: #101012; border-radius: 8px; overflow: hidden; }
+.harness-terminal .xterm { height: 100%; }
+.harness-terminal .xterm-helper-textarea { padding: 0; border: 0; resize: none; }
+.harness-return { position: fixed; right: 24px; bottom: 24px; z-index: 2000; box-shadow: 0 4px 18px #0004; }

@@ -1,3 +1,4 @@
+import { HarnessButton, memoryMessage } from '../components/Harness'
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
 import ReactFlow, {
   Background,
@@ -1356,6 +1357,7 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
                   {memoryPreview && (
                     <div className="canvas-subcard">
                       <strong>本地记忆候选预览（{memoryPreview.length} 条，未入库）</strong>
+                      <HarnessButton title="本地候选记忆 · 未复核" text={memoryMessage(memoryPreview)} target={targetAgent} projectId={activeProjectId} />
                       {memoryPreview.map((c, idx) => (
                         <div key={idx} className="canvas-mem-item">
                           <span className="canvas-mini-tag">{c.kind}</span> {c.content}
@@ -1382,6 +1384,8 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
                         >
                           复制正文
                         </button>
+                        <HarnessButton title={canvas?.title || '画布预览'} text={preview.text} disabled={previewStale}
+                          target={targetAgent} projectId={activeProjectId} />
                         <button onClick={commitPreview} disabled={previewStale}>保存快照</button>
                       </div>
                     </div>

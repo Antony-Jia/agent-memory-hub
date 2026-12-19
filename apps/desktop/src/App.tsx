@@ -1,3 +1,4 @@
+import { HarnessProvider } from './components/Harness'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Layout } from './components/Layout'
 import { Dashboard } from './pages/Dashboard'
@@ -19,6 +20,10 @@ export interface CanvasNavigationGuard {
 }
 
 export default function App() {
+  return <HarnessProvider><Workspace /></HarnessProvider>
+}
+
+function Workspace() {
   const [page, setPage] = useState('Dashboard')
   const [canvasSaveStatus, setCanvasSaveStatus] = useState<CanvasSaveStatus>('idle')
   const canvasGuardRef = useRef<CanvasNavigationGuard | null>(null)

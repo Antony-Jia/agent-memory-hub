@@ -1,3 +1,4 @@
+import { HarnessButton } from '../components/Harness'
 import { useEffect, useState } from 'react'
 import { api } from '../api/client'
 import { EmptyState, PageHeader } from '../components/Layout'
@@ -128,6 +129,8 @@ export function Handoffs() {
           {selected && (
             <>
               <div className="toolbar">
+                <HarnessButton title="交接快照" text={selected.content_markdown} target={selected.target_agent}
+                  projectId={selected.project_id || tasks.find((t) => t.id === selected.task_id)?.project_id} />
                 <button onClick={() => copyPrompt(selected.id)}>复制交接 Prompt</button>
                 <button className="secondary" onClick={() => exportSelected(selected.id)}>导出 JSON/Markdown</button>
               </div>

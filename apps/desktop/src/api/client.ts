@@ -1,3 +1,5 @@
+import { invoke } from '@tauri-apps/api/core'
+
 let apiBase = import.meta.env.VITE_AMH_API ?? 'http://127.0.0.1:8765'
 let runtimeToken = ''
 
@@ -24,7 +26,6 @@ export async function initDesktopApi(): Promise<boolean> {
   const deadline = Date.now() + 240_000
   while (Date.now() < deadline) {
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const config = await invoke<{ api_base?: string; token?: string } | null>('local_api_config')
       if (config?.api_base) {
         apiBase = config.api_base

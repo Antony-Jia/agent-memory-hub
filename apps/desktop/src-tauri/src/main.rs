@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(unix)]
+mod harness;
+
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -410,7 +413,16 @@ fn local_api_config(state: State<'_, Arc<SidecarState>>) -> LocalApiConfigResult
 }
 
 fn main() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(unix)]
+    let builder = builder.manage(harness::Harness::default())
+        .invoke_handler(tauri::generate_handler![
+            local_api_config, harness::harness_available, harness::harness_start,
+            harness::harness_input, harness::harness_resize, harness::harness_stop
+        ]);
+    #[cfg(not(unix))]
+    let builder = builder.invoke_handler(tauri::generate_handler![local_api_config]);
+    let app = builder
         .manage(Arc::new(SidecarState::default()))
         .setup(|app| {
             let state = app.state::<Arc<SidecarState>>().inner().clone();
@@ -418,7 +430,6 @@ fn main() {
             thread::spawn(move || bootstrap(&app_handle, &state));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![local_api_config])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
     app.run(|app_handle, event| {
@@ -426,6 +437,8 @@ fn main() {
             // Tauri exits the process directly after the event loop, so normal
             // Drop implementations are not a reliable child-process cleanup
             // hook. Kill only the sidecar owned by this app instance here.
+            #[cfg(unix)]
+            app_handle.state::<harness::Harness>().stop(None);
             terminate_owned_child(&app_handle.state::<Arc<SidecarState>>());
         }
     });

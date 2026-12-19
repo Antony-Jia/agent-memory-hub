@@ -1,3 +1,4 @@
+import { HarnessButton, memoryMessage } from '../components/Harness'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { EmptyState, PageHeader } from '../components/Layout'
@@ -448,6 +449,9 @@ export function Memories() {
       {activeRun && !runActive && (
         <div className="card muted">
           最近一次提取：{runStatusLabel(activeRun.status)} · {activeRun.progress?.candidates ?? 0} 候选 / {activeRun.progress?.new_memories ?? 0} 新增
+          {activeRun.progress?.candidates > 0 && <span style={{ marginLeft: 10 }}><HarnessButton title="本次提取的候选记忆 · 未复核"
+            text={memoryMessage((activeRun.batches ?? []).flatMap((batch: any) => batch.result?.candidates ?? []))}
+            projectId={activeRun.project_id || tasks.find((t) => t.id === activeRun.task_id)?.project_id} /></span>}
           {['failed', 'cancelled', 'partial'].includes(activeRun.status) && <button className="secondary" style={{ marginLeft: 10 }} onClick={retryRun}>重试</button>}
         </div>
       )}
@@ -470,6 +474,9 @@ export function Memories() {
           {selected && (
             <>
               <div className="toolbar">
+                <HarnessButton title={selected.subject || '压缩记忆'} disabled={!draft.trim()}
+                  text={memoryMessage([{ content: draft, applies_when: appliesWhen, future_effect: futureEffect, rationale }])}
+                  projectId={selected.scope === 'project' ? selected.scope_id : tasks.find((t) => t.id === selected.scope_id)?.project_id} />
                 <button onClick={() => review('confirm')} disabled={selected.state === 'confirmed'}>确认</button>
                 <button className="secondary" onClick={() => review('reject')}>拒绝</button>
                 <button className="secondary" onClick={() => review('archive')}>归档</button>
