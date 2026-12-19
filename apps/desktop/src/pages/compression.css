@@ -1,0 +1,23 @@
+.compress-grid:not([hidden]) { display:grid; grid-template-columns:minmax(345px, 35%) minmax(0,1fr); gap:18px; align-items:start }
+.compress fieldset, .compress-right, .compress-list { display:flex; flex-direction:column; gap:12px; margin:0; min-width:0 }
+.compress h2, .compress p { margin:0; overflow-wrap:anywhere }
+.compress h2 { font-size:15px }
+.compress small, .compress summary { color:var(--muted); line-height:1.6; overflow-wrap:anywhere }
+.compress summary { cursor:pointer }
+.compress input:not([type=checkbox]), .compress textarea, .compress select { min-width:0; width:100% }
+.compress-row, .compress-tabs, .compress-picker label, .compress-list button { display:flex; align-items:center; gap:8px; justify-content:space-between }
+.compress-row label { flex:none }
+.compress-row select { width:auto }
+.compress-tabs { gap:2px; background:var(--bg); border-radius:10px; padding:4px }
+.compress-tabs button { flex:1; padding:7px 2px; background:transparent; border:none; color:var(--muted); font-size:13px }
+.compress-tabs button[aria-pressed=true] { background:var(--selected); color:var(--accent) }
+.compress-picker { max-height:158px; overflow:auto; border-bottom:1px solid var(--line-soft) }
+.compress-picker label { padding:6px; cursor:pointer; border-radius:6px }
+.compress-picker label:hover { background:var(--hover) }
+.compress-picker span, .compress-list strong { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left }
+.compress-picker input { flex:none; accent-color:var(--primary) }
+.compress-empty { padding:40px 25px; display:grid; gap:10px; border-style:dashed }
+.compress pre { white-space:pre-wrap; overflow-wrap:anywhere; font-family:inherit; font-size:13px; line-height:1.7; max-height:32vh; overflow:auto; background:var(--bg); border-radius:9px; padding:14px; margin:0 }
+.compress p[role=status] { margin-bottom:12px }
+.compress-error { color:var(--red) }
+@media(max-width:850px){.compress-grid:not([hidden]) { grid-template-columns:minmax(0,1fr) }}

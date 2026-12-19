@@ -61,6 +61,11 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
 }
 
 export const api = {
+  compressionPreview: (body: object) => request<any>('/api/v1/compression/preview', { method: 'POST', body: JSON.stringify(body) }),
+  compress: (body: object) => request<{content: string; model: string}>('/api/v1/compression/run', { method: 'POST', body: JSON.stringify(body) }),
+  compressionCopies: () => request<any[]>('/api/v1/compression/copies'),
+  compressionCopy: (id: string) => request<any>('/api/v1/compression/copies/' + id),
+  saveCompression: (body: object) => request<{id: string}>('/api/v1/compression/copies', { method: 'POST', body: JSON.stringify(body) }),
   dashboard: () => request<any>('/api/v1/dashboard'),
   sources: () => request<any[]>('/api/v1/sources'),
   sourceStatus: () => request<any[]>('/api/v1/sources/status'),

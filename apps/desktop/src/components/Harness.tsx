@@ -24,15 +24,20 @@ export function memoryMessage(items: MemoryText[]) {
   return [...new Set(parts)].join('\n\n')
 }
 
-export function HarnessButton({ disabled, ...source }: Source & { disabled?: boolean }) {
+export function HarnessButton({ disabled, primary, ...source }: Source & { disabled?: boolean; primary?: boolean }) {
   const open = useContext(Launch)
-  return <button className="secondary" disabled={disabled || !source.text?.trim()} onClick={() => open(source)}>
-    {desktop ? '在 CLI 中对话' : '准备 CLI 消息'}
+  return <button className={primary ? undefined : "secondary"} disabled={disabled || !source.text?.trim()} onClick={() => open(source)}>
+    {desktop ? '带入对话 →' : '准备对话 →'}
   </button>
 }
 
 export function HarnessProvider({ children }: { children: ReactNode }) {
   const [source, setSource] = useState<Source>()
+  const [incoming, setIncoming] = useState<Source>()
+  const [confirmEnd, setConfirmEnd] = useState(false)
+  const [checking, setChecking] = useState(desktop)
+  const [expanded, setExpanded] = useState(false)
+  const requestField = useRef<HTMLTextAreaElement>(null)
   const [hidden, setHidden] = useState(false)
   const [agent, setAgent] = useState<Agent>('codex')
   const [available, setAvailable] = useState<Agent[]>([])
@@ -53,6 +58,12 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   const bytes = new TextEncoder().encode(prompt).length
   const targetCwd = cwd.trim()
   const busy = status === 'starting' || status === 'stopping'
+  const problem = !message.trim() ? '请补充背景材料' : bytes > 98304 ? '首条消息超过 96 KiB，请精简背景' :
+    !desktop ? '' : checking ? '正在检测本机 CLI…' : !available.length ? '未找到可用的 CLI，仍可复制消息' :
+    !targetCwd.startsWith('/') ? '请选择工作目录或填写绝对路径' : ''
+  const changed = !!source && (instruction.length > 0 || message !== source.text)
+  const agentKey = 'amh:preferred-cli'
+
 
   function dispose() {
     observer.current?.disconnect()
@@ -67,11 +78,12 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
     if (desktop) {
       invoke<Agent[]>('harness_available').then((found) => {
         if (cancelled) return
+        setChecking(false)
         setAvailable(found)
         const preferred = source.target?.toLowerCase() === 'antigravity' ? 'agy' : source.target?.toLowerCase()
-        setAgent(found.find((item) => item === preferred) ?? found[0] ?? 'codex')
-        if (!found.length) setNotice('未发现 codex、agy 或 pi，请安装 CLI 后重新打开。')
-      }).catch((e) => { if (!cancelled) setNotice(String(e)) })
+        setAgent(found.find((item) => item === preferred) ?? found.find((item) => item === localStorage.getItem(agentKey)) ?? found[0] ?? 'codex')
+
+      }).catch((e) => { if (!cancelled) { setChecking(false); setNotice(String(e)) } })
       api.projects().then((rows) => {
         if (cancelled) return
         setProjects(rows.filter((p) => p.canonical_root))
@@ -87,9 +99,10 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
     if (!panel) return
     if (source && !hidden) {
       if (!panel.open) panel.showModal()
-      terminal.current?.focus()
+      if (status === 'draft') requestField.current?.focus()
+      else terminal.current?.focus()
     } else if (panel.open) panel.close()
-  }, [source, hidden])
+  }, [source, hidden, status])
 
   useEffect(() => () => {
     if (session.current) void invoke('harness_stop', { id: session.current })
@@ -98,10 +111,18 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
 
   function open(next: Source) {
     setHidden(false)
-    if (source && status !== 'ended') {
-      setNotice('当前对话仍在运行。请先结束本次会话，再从新材料发起对话。')
+    if (source && (status === 'running' || (status === 'draft' && changed))) {
+      if (source.text !== next.text || source.projectId !== next.projectId) setIncoming(next)
       return
     }
+    prepare(next)
+  }
+
+  function prepare(next: Source) {
+    setIncoming(undefined)
+    setExpanded(false)
+    setConfirmEnd(false)
+    setChecking(desktop)
     dispose()
     setSource(next)
     setStatus('draft')
@@ -114,13 +135,29 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
 
   function close() {
     if (busy) return
-    if (status === 'running') { setHidden(true); return }
+    setConfirmEnd(false)
+    if (status === 'running' || (status === 'draft' && changed)) { setHidden(true); return }
     dispose()
     setSource(undefined)
   }
 
+  async function pickFolder() {
+    try {
+      const dir = await invoke<string | null>('harness_folder')
+      if (dir) { setCwd(dir); setNotice('') }
+    } catch { setNotice('无法打开目录选择器，请直接填写路径') }
+  }
+
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text)
+      setNotice(status === 'running' ? '材料已复制，请在终端按 ⌘V 粘贴，检查后发送。' : '已复制完整首条消息')
+      if (status === 'running') { setIncoming(undefined); terminal.current?.focus() }
+    } catch { setNotice('无法访问剪贴板，请展开正文手动复制') }
+  }
+
   async function start() {
-    if (launching.current || !host.current || status !== 'draft') return
+    if (!desktop || problem || incoming || launching.current || !host.current || status !== 'draft') return
     launching.current = true
     setNotice('')
     setStatus('starting')
@@ -179,6 +216,7 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
       }
       if (!exited) {
         session.current = id
+        localStorage.setItem(agentKey, agent)
         if (term.cols !== initialCols || term.rows !== initialRows) {
           void invoke('harness_resize', { id, cols: term.cols, rows: term.rows })
         }
@@ -197,8 +235,8 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
 
   async function stop() {
     const id = session.current
-    if (!id || !window.confirm('结束 CLI 和正在执行的操作？已保存的对话仍由 CLI 管理。')) return
-    if (session.current !== id) return
+    if (!id) return
+    setConfirmEnd(false)
     setStatus('stopping')
     try {
       await invoke('harness_stop', { id })
@@ -216,48 +254,82 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   return <Launch.Provider value={open}>
     {children}
     {source && hidden && <button className="harness-return" onClick={() => setHidden(false)}>
-      {names[agent]} · {status === 'ended' ? '查看输出' : '返回对话'}
+      {status === 'draft' ? '继续编辑草稿' : names[agent] + (status === 'ended' ? ' · 查看输出' : ' · 返回对话')}
     </button>}
-    <dialog ref={dialog} className="harness" data-terminal={status !== 'draft'}
-      onCancel={(e) => { e.preventDefault(); if (status !== 'running') close() }}
-      onKeyDown={(e) => e.stopPropagation()}>
+    <dialog ref={dialog} className="harness" data-terminal={status !== 'draft'} aria-label="Agent 对话"
+      onCancel={(e) => { e.preventDefault(); if (confirmEnd) setConfirmEnd(false); else if (status !== 'running') close() }}
+      onKeyDown={(e) => {
+        e.stopPropagation()
+        if (e.nativeEvent.isComposing || status !== 'draft' || !(e.metaKey || e.ctrlKey) || e.key !== 'Enter') return
+        e.preventDefault()
+        if (desktop) void start()
+        else if (message.trim()) void copy(prompt)
+      }}>
       {source && <>
         <header>
-          <strong>{status === 'draft' ? '开启 CLI 对话' : names[agent]} · {source.title}</strong>
-          {status === 'running' && <button className="secondary" onClick={stop}>结束会话</button>}
-          <button className="secondary" disabled={busy} onClick={close}>{status === 'running' ? '收起' : '关闭'}</button>
+          <strong title={source.title}>{status === 'draft' ? '新对话' : names[agent]} · {source.title}</strong>
+          {status === 'running' && <button className="secondary" onClick={() => setConfirmEnd(true)}>结束会话</button>}
+          {status === 'ended' && <button onClick={() => { const text = message; const ask = instruction; prepare(source); setMessage(text); setInstruction(ask) }}>重新编辑</button>}
+          {status === 'draft' && changed && <button className="secondary" onClick={() => {
+            if (window.confirm('放弃这份对话草稿？源材料会保留。')) { setSource(undefined); setIncoming(undefined) }
+          }}>放弃草稿</button>}
+          <button className="secondary" disabled={busy} onClick={close}>{status === 'running' || (status === 'draft' && changed) ? '收起' : '关闭'}</button>
         </header>
+        {confirmEnd && status === 'running' && <div className="harness-choice">
+          <span>结束会中断正在执行的操作。只想离开窗口时可选「收起」。</span>
+          <button className="secondary" onClick={() => { setConfirmEnd(false); terminal.current?.focus() }}>继续对话</button>
+          <button onClick={stop}>确认结束</button>
+        </div>}
+        {incoming && <div className="harness-choice">
+          <span>已选择「{incoming.title}」{status === 'running' ? '，当前会话仍在运行。' : '。'}</span>
+          {status === 'running' ? <>
+            <button onClick={() => void copy(incoming.text)}>复制到剪贴板</button>
+            <button className="secondary" onClick={() => setConfirmEnd(true)}>结束后新开</button>
+          </> : <>
+            {status === 'draft' && source.projectId === incoming.projectId && <button onClick={() => {
+              setMessage(message + '\n\n' + incoming.text); setIncoming(undefined); setExpanded(true)
+            }}>追加到草稿</button>}
+            <button className="secondary" onClick={() => prepare(incoming)}>{status === 'draft' ? '替换草稿' : '用新材料开启对话'}</button>
+          </>}
+          <button className="secondary" onClick={() => setIncoming(undefined)}>取消</button>
+        </div>}
         {status === 'draft' && <div className="harness-form">
-          {desktop && <div className="harness-row">
-            <label>Agent
-              <select value={agent} onChange={(e) => setAgent(e.target.value as Agent)}>
-                {(Object.keys(names) as Agent[]).map((key) => <option key={key} value={key} disabled={!available.includes(key)}>
-                  {names[key]}{available.includes(key) ? '' : ' · 未检测到'}
-                </option>)}
-              </select>
-            </label>
-            <label>工作目录
-              <input list="harness-folders" placeholder="选择项目或填写绝对路径" value={cwd} onChange={(e) => setCwd(e.target.value)} />
-              <datalist id="harness-folders">{projects.map((p) => <option key={p.canonical_root} value={p.canonical_root}>{p.name}</option>)}</datalist>
-            </label>
+          {desktop && <div className="agent-options" role="group" aria-label="选择 Agent">
+            {(Object.keys(names) as Agent[]).map((key) => <button key={key} className="secondary" aria-pressed={key === agent}
+              disabled={!available.includes(key)} onClick={() => setAgent(key)}>
+              {names[key]}{!checking && !available.includes(key) ? ' · 未安装' : ''}
+            </button>)}
           </div>}
-          <label>压缩内容 · 仅修改本次发送的副本
-            <textarea className="harness-context" value={message} onChange={(e) => setMessage(e.target.value)} />
+          <label>希望 Agent 做什么？
+            <textarea ref={requestField} value={instruction} placeholder="例如：根据上次的失败记录继续排查。留空则只确认背景，等待提问。" onChange={(e) => setInstruction(e.target.value)} />
           </label>
-          <label>本轮请求
-            <textarea value={instruction} placeholder="留空时仅确认背景，等待下一条指令。" onChange={(e) => setInstruction(e.target.value)} />
-          </label>
-          <details><summary>查看完整首条消息 · {(bytes / 1024).toFixed(1)} KiB</summary><pre>{prompt}</pre></details>
+          <div className="harness-material">
+            <button className="secondary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              <span>已附背景 · {message.length.toLocaleString()} 字符</span><span>{expanded ? '收起' : '查看与编辑'}</span>
+            </button>
+            {expanded ? <>
+              <textarea aria-label="本次对话的背景副本" className="harness-context" value={message} onChange={(e) => setMessage(e.target.value)} />
+              <button className="secondary" disabled={message === source.text} onClick={() => setMessage(source.text)}>恢复原文</button>
+            </> : <p>{message.slice(0, 180)}</p>}
+          </div>
+          {desktop && <label>工作目录
+            <div className="harness-row">
+              <input aria-label="工作目录" list="harness-folders" placeholder="选择文件夹或填写绝对路径" value={cwd} onChange={(e) => setCwd(e.target.value)} />
+              <datalist id="harness-folders">{projects.map((p) => <option key={p.canonical_root} value={p.canonical_root}>{p.name}</option>)}</datalist>
+              <button className="secondary" onClick={pickFolder}>浏览…</button>
+            </div>
+          </label>}
+          <details><summary>核对完整首条消息 · {(bytes / 1024).toFixed(1)} KiB</summary><pre>{prompt}</pre></details>
           <div className="muted">{desktop
-            ? '发送后会在所选目录启动新会话。首条消息作为进程参数传入，可能被本机其他进程看到。CLI 按自身配置调用模型、执行工具并保留历史。发送前请移除敏感内容。'
-            : '浏览器仅支持准备消息。请在桌面应用中启动交互终端，或复制后粘贴到已打开的 CLI。'}</div>
-          {bytes > 98304 && <span>首条消息超过 96 KiB，请精简后再启动。</span>}
+            ? 'CLI 按自身配置调用模型、执行工具并保留历史。首条消息可能在本机进程参数中可见，发送前请移除敏感内容。'
+            : '浏览器中可复制消息后粘贴至 CLI。桌面应用支持直接启动对话。'}</div>
+          {problem && <span role="status">{problem}</span>}
           <footer>
-            <button className="secondary" disabled={!message.trim()} onClick={() => navigator.clipboard.writeText(prompt).then(() => setNotice('已复制首条消息'), () => setNotice('复制失败，请展开完整消息手动复制'))}>复制首条消息</button>
-            {desktop && <button disabled={!available.includes(agent) || !targetCwd.startsWith('/') || !message.trim() || bytes > 98304} onClick={start}>发送并启动 {names[agent]}</button>}
+            <button className={desktop ? 'secondary' : ''} disabled={!message.trim()} onClick={() => void copy(prompt)}>复制首条消息</button>
+            {desktop && <button disabled={!!problem || !!incoming} onClick={start}>发送至 {names[agent]}　⌘ ↵</button>}
           </footer>
         </div>}
-        {status !== 'draft' && <div className="harness-path">{cwd} · {status === 'running' ? '直接在终端输入，收起后继续运行' : status === 'ended' ? '对话已结束' : '处理中…'}</div>}
+        {status !== 'draft' && <div className="harness-path">{cwd} · {status === 'running' ? '在终端直接输入，收起后继续运行' : status === 'ended' ? '对话已结束' : status === 'starting' ? '正在启动…' : '正在结束…'}</div>}
         <div ref={host} className="harness-terminal" hidden={status === 'draft'} />
         {notice && <div role="status" className="harness-notice">{notice}</div>}
       </>}

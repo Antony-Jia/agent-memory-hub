@@ -35,6 +35,7 @@ from services.core.report_engine.engine import ReportEngine
 from services.core.tag_engine.service import TagError, TagService
 from services.core.task_engine.engine import TaskEngine
 
+from .compression import Compression, Execution, Selection, Snapshot
 from .security import load_or_create_instance_id, load_or_create_token
 
 logger = logging.getLogger(__name__)
@@ -443,6 +444,42 @@ def create_app(
         else:
             results = results[:limit]
         return {"query": q, "results": results}
+
+    compression = Compression(store, context.llm)
+
+    @app.post("/api/v1/compression/preview", dependencies=[Depends(authenticate)])
+    def preview_compression(body: Selection):
+        try:
+            return compression.prepare(body)
+        except (KeyError, ValueError) as exc:
+            raise error_response(exc) from exc
+
+    @app.post("/api/v1/compression/run", dependencies=[Depends(authenticate)])
+    def run_compression(body: Execution):
+        try:
+            return compression.execute(body)
+        except (KeyError, ValueError, PermissionError) as exc:
+            raise error_response(exc) from exc
+        except OpenCodeError as exc:
+            raise HTTPException(502, "模型调用失败或未返回有效正文，请检查配置并重试") from exc
+
+    @app.get("/api/v1/compression/copies", dependencies=[Depends(authenticate)])
+    def list_copies():
+        return compression.history()
+
+    @app.get("/api/v1/compression/copies/{key}", dependencies=[Depends(authenticate)])
+    def read_copy(key: str):
+        try:
+            return compression.history(key)
+        except KeyError as exc:
+            raise error_response(exc) from exc
+
+    @app.post("/api/v1/compression/copies", dependencies=[Depends(authenticate)], status_code=201)
+    def save_copy(body: Snapshot):
+        try:
+            return {"id": compression.save(body)}
+        except ValueError as exc:
+            raise error_response(exc) from exc
 
     @app.get("/api/v1/llm/status", dependencies=[Depends(authenticate)])
     def llm_status() -> dict[str, Any]:

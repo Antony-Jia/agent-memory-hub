@@ -13,6 +13,9 @@ export interface CanvasHandoffItem {
   target_canvas_id?: string
 }
 
+export const LAST_CANVAS = 'amh:last-canvas'
+export const MEMORY_RUN = 'amh:memory-run'
+
 const KEY = 'amh:canvas-pending'
 const MAX_ITEMS = 50
 

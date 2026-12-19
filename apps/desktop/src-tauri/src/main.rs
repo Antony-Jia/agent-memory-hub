@@ -417,7 +417,7 @@ fn main() {
     #[cfg(unix)]
     let builder = builder.manage(harness::Harness::default())
         .invoke_handler(tauri::generate_handler![
-            local_api_config, harness::harness_available, harness::harness_start,
+            local_api_config, harness::harness_folder, harness::harness_available, harness::harness_start,
             harness::harness_input, harness::harness_resize, harness::harness_stop
         ]);
     #[cfg(not(unix))]

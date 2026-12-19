@@ -66,7 +66,8 @@ class CanvasError(ValueError):
 
 
 class CanvasEngine:
-    def __init__(self, store: SQLiteStore):
+    def __init__(self, store: SQLiteStore, *, read_only: bool = False):
+        self.read_only = read_only
         self.store = store
 
     def _project_exists(self, project_id: str) -> bool:
@@ -329,7 +330,7 @@ class CanvasEngine:
                 try:
                     from services.core.memory_engine.engine import MemoryEngine
 
-                    memory = MemoryEngine(self.store).get_memory(memory_id)
+                    memory = MemoryEngine(self.store).get_memory(memory_id, read_only=self.read_only)
                 except Exception:
                     memory = None
                 if not memory:
@@ -590,7 +591,7 @@ class CanvasEngine:
                 try:
                     from services.core.memory_engine.engine import MemoryEngine
 
-                    memory = MemoryEngine(self.store).get_memory(memory_id)
+                    memory = MemoryEngine(self.store).get_memory(memory_id, read_only=self.read_only)
                 except Exception:
                     memory = None
                 if not memory:
@@ -1018,7 +1019,7 @@ class CanvasEngine:
                 if memory_id in excluded_memory_ids:
                     omitted.append({"node_id": node.id, "memory_id": memory_id, "reason": "excluded for this output"})
                     continue
-                memory = MemoryEngine(self.store).get_memory(memory_id)
+                memory = MemoryEngine(self.store).get_memory(memory_id, read_only=self.read_only)
                 revision_num = int(data.get("revision") or 1)
                 if not memory:
                     invalid.append({"node_id": node.id, "reason": "memory missing"})

@@ -98,7 +98,8 @@ export function Dashboard() {
         subtitle={new Date().toLocaleDateString('zh-CN', { dateStyle: 'full' })}
         actions={<>
           <button className="secondary refresh" aria-label="刷新概览" title="刷新概览" disabled={loading} onClick={refresh}><Icon name="refresh" size={16} /></button>
-          <button disabled={!data || saving} onClick={shutdownCheckpoint}><Icon name="save" size={16} />{saving ? '保存中…' : '关机前保存'}</button>
+          <button className="secondary" disabled={!data || saving} onClick={shutdownCheckpoint}><Icon name="save" size={16} />{saving ? '保存中…' : '关机前保存'}</button>
+          <button onClick={() => navigateTo('History')}>从历史选材 →</button>
         </>}
       />
       {error && <div className="card connection" role="alert">

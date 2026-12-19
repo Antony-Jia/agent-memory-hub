@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import type { CanvasHandoffItem } from '../utils/canvasHandoff'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { EmptyState, PageHeader } from '../components/Layout'
 import { ProviderBadge, providerClass } from '../components/ProviderBadge'
@@ -32,6 +33,8 @@ export function History() {
   const [tasks, setTasks] = useState<any[]>([])
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<any[]>([])
+  const [picks, setPicks] = useState<Record<string, CanvasHandoffItem[]>>({})
+  const requestId = useRef(0)
   const [selected, setSelected] = useState<any>()
   useEffect(() => {
     api.projects().then(setProjects).catch(console.error)
@@ -42,6 +45,7 @@ export function History() {
       localStorage.removeItem('amh:history-focus')
       const focus = JSON.parse(raw)
       if (focus?.session_id) {
+        const id = ++requestId.current
         Promise.all([api.session(focus.session_id), api.branches(focus.session_id).catch(() => null)])
           .then(async ([session, branches]) => {
             const wanted = new Set((focus.event_ids ?? []).map(String))
@@ -60,7 +64,7 @@ export function History() {
               }
               pages += 1
             }
-            setSelected({ ...merged, branchTree: branches, __highlight: focus.event_ids ?? [] })
+            if (requestId.current === id) setSelected({ ...merged, branchTree: branches, __highlight: focus.event_ids ?? [] })
           })
           .catch(console.error)
       }
@@ -77,14 +81,17 @@ export function History() {
     setResults(response.results)
   }
   async function openSession(item: any) {
+    const id = ++requestId.current
     const sessionId = item.session_id || item.id
     if (!sessionId) return setSelected({ events: [item] })
     const [session, branches] = await Promise.all([api.session(sessionId), api.branches(sessionId).catch(() => null)])
-    setSelected({ ...session, branchTree: branches })
+    if (requestId.current === id) setSelected({ ...session, branchTree: branches })
   }
   async function loadMoreEvents() {
     if (!selected?.id || !selected?.next_cursor) return
+    const id = requestId.current
     const page = await api.sessionEvents(selected.id, { cursor: selected.next_cursor, limit: 200 })
+    if (requestId.current !== id) return
     setSelected({
       ...selected,
       events: [...(selected.events ?? []), ...(page.items ?? [])],
@@ -95,8 +102,9 @@ export function History() {
   }
   async function syncTranscript() {
     if (!selected?.id) return
+    const id = requestId.current
     await api.syncTranscript(selected.id)
-    await openSession(selected)
+    if (requestId.current === id) await openSession(selected)
   }
   const branchById = new Map<string, any>((selected?.branchTree?.nodes ?? []).map((node: any) => [node.id, node]))
   const branchRoots = selected?.branchTree?.roots ?? []
@@ -145,20 +153,25 @@ export function History() {
                   <strong>{item.title || item.content_text || item.source_session_id}</strong>
                   <span className="row-subtitle">{item.surface || item.event_type || 'agent session'} · {item.status || 'recorded'}</span>
                 </div>
-                <span className="row-meta">{formatDateTime(item.updated_at || item.timestamp)}</span>
+                <span className="row-meta">{picks[item.session_id || item.id]?.length ? '已选 ' + picks[item.session_id || item.id].length + ' 项' : formatDateTime(item.updated_at || item.timestamp)}</span>
               </button>
             )
           })}
           {!results.length && !sessions.length && <EmptyState text="暂无历史记录" />}
         </div>
         <div className="card detail">
-          {!selected && <EmptyState text="选择左侧记录查看 Session Detail" />}
+          {!selected && <EmptyState text="选择左侧会话，查看过程或选取材料" />}
           {selected && (
             <>
               <div className="detail-actions">
                 {selected.source_metadata?.transcript_path && <button className="secondary" onClick={syncTranscript}>同步 Transcript</button>}
               </div>
-              <SessionTrace key={selected.id ?? 'event-detail'} session={selected} events={selected.events ?? []} usage={selected.usage} highlightEventIds={selected.__highlight} taskId={taskId || undefined} />
+              <SessionTrace key={selected.id ?? 'event-detail'}
+                items={picks[selected.id] ?? []}
+                setItems={(update) => setPicks((previous) => ({
+                  ...previous, [selected.id]: typeof update === 'function' ? update(previous[selected.id] ?? []) : update,
+                }))}
+                session={selected} events={selected.events ?? []} usage={selected.usage} highlightEventIds={selected.__highlight} taskId={taskId || undefined} />
               {selected.has_more && <button className="secondary" onClick={loadMoreEvents}>继续加载后续事件（已加载 {selected.events?.length ?? 0}/{selected.coverage?.total_events ?? '?'}）</button>}
               {(selected.artifacts ?? []).length > 0 && (
                 <details className="secondary-details">

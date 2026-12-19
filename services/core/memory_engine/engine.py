@@ -105,10 +105,19 @@ class MemoryEngine:
     def __init__(self, store: SQLiteStore, llm: Any | None = None):
         self.store = store
         self.llm = llm
-        self._workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="amh-memory-run")
+        self._workers: ThreadPoolExecutor | None = None
+        self._workers_lock = threading.Lock()
         self._stopping = threading.Event()
         self._selection_lock = threading.RLock()
         self._selection_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def _get_workers(self) -> ThreadPoolExecutor:
+        with self._workers_lock:
+            if self._stopping.is_set():
+                raise RuntimeError("memory workers are shutting down")
+            if self._workers is None:
+                self._workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="amh-memory-run")
+            return self._workers
 
     def _evidence_rows(self, memory_id: str, revision: int) -> list[dict[str, Any]]:
         with self.store._lock:
@@ -184,8 +193,9 @@ class MemoryEngine:
                 (now, now),
             )
 
-    def get_memory(self, memory_id: str, revision: int | None = None) -> dict[str, Any] | None:
-        self._expire_due_memories()
+    def get_memory(self, memory_id: str, revision: int | None = None, *, read_only: bool = False) -> dict[str, Any] | None:
+        if not read_only:
+            self._expire_due_memories()
         with self.store._lock:
             row = self.store.conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
         if not row:
@@ -1416,7 +1426,10 @@ class MemoryEngine:
     def shutdown(self) -> None:
         """Stop between batches and drain workers before the store is closed."""
         self._stopping.set()
-        self._workers.shutdown(wait=True)
+        with self._workers_lock:
+            workers = self._workers
+        if workers is not None:
+            workers.shutdown(wait=True)
 
     def _queue_run(
         self,
@@ -1471,7 +1484,7 @@ class MemoryEngine:
                     )
 
         try:
-            self._workers.submit(work)
+            self._get_workers().submit(work)
         except RuntimeError:
             self.cancel_run(run_id)
             raise ValueError("STORE_BUSY: memory workers are shutting down")

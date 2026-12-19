@@ -1,12 +1,14 @@
 import { HarnessButton, memoryMessage } from '../components/Harness'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { MEMORY_RUN as RUN_STORAGE_KEY } from '../utils/canvasHandoff'
+import { navigateTo } from '../navigation'
 import { api } from '../api/client'
 import { EmptyState, PageHeader } from '../components/Layout'
 import { formatDateTime, formatNumber } from '../utils'
 
 const kinds = ['preference', 'fact', 'decision', 'constraint', 'progress', 'failure', 'procedure']
 const states = ['candidate', 'confirmed', 'rejected', 'superseded', 'expired', 'archived']
-const RUN_STORAGE_KEY = 'amh:memory-run'
+
 
 function eventLabel(event: any): string {
   const time = event.timestamp ? String(event.timestamp).slice(11, 19) : ''
@@ -15,6 +17,9 @@ function eventLabel(event: any): string {
 }
 
 export function Memories() {
+  const [extractTaskId, setExtractTaskId] = useState('')
+  const [extract, setExtract] = useState(false)
+  const [omitted, setOmitted] = useState<Set<number>>(new Set())
   const [projects, setProjects] = useState<any[]>([])
   const [tasks, setTasks] = useState<any[]>([])
   const [projectId, setProjectId] = useState('')
@@ -43,7 +48,9 @@ export function Memories() {
   const [activeRun, setActiveRun] = useState<any>()
   const [submitting, setSubmitting] = useState(false)
 
-  const task = useMemo(() => tasks.find((item) => item.id === taskId), [tasks, taskId])
+  const refreshId = useRef(0)
+  const tagQuery = useRef(0)
+  const task = useMemo(() => tasks.find((item) => item.id === extractTaskId), [tasks, extractTaskId])
   const taskSessions: any[] = task?.sessions ?? []
 
   async function refresh() {
@@ -54,11 +61,13 @@ export function Memories() {
       state: state || undefined,
       query: query || undefined,
     }
+    const version = ++refreshId.current
     const result = await api.memories(params)
+    if (version !== refreshId.current) return
     setItems(result.items ?? [])
     if (selected) {
         const next = (result.items ?? []).find((item: any) => item.id === selected.id)
-        if (next) selectMemory(next)
+        if (!next) setSelected(undefined)
     }
   }
 
@@ -71,9 +80,9 @@ export function Memories() {
       const ref = JSON.parse(raw)
       if (ref?.run_id) {
         api.memoryRun(ref.run_id).then((run) => {
-          if (run && ['queued', 'running'].includes(run.status)) {
+          if (run) {
             setActiveRun(run)
-            setTaskId((current) => current || ref.task_id || '')
+            if (['queued', 'running'].includes(run.status)) setExtractTaskId((current) => current || ref.task_id || '')
           } else {
             localStorage.removeItem(RUN_STORAGE_KEY)
           }
@@ -93,7 +102,7 @@ export function Memories() {
     invalidateEstimate()
     setRunStatus('')
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [taskId, tasks])
+  }, [extractTaskId, tasks])
 
   function selectMemory(item: any) {
     setSelected(item)
@@ -103,7 +112,11 @@ export function Memories() {
     setRationale(item.rationale ?? '')
     setScope(item.scope ?? 'task')
     setExpiresAt(item.expires_at ? String(item.expires_at).slice(0, 10) : '')
-    api.objectTags('memory', item.id).then(setMemoryTags).catch(() => setMemoryTags([]))
+    const version = ++tagQuery.current
+    setMemoryTags([])
+    api.objectTags('memory', item.id).then((tags) => {
+      if (version === tagQuery.current) setMemoryTags(tags)
+    }).catch(() => {})
   }
 
   async function suggestTagsForMemory() {
@@ -212,14 +225,14 @@ export function Memories() {
   }
 
   async function previewEstimate() {
-    if (!taskId) return alert('请先选择任务')
+    if (!extractTaskId) return alert('请先选择任务')
     const selections = buildSelections()
     if (!selections.length) return alert('请至少勾选一个会话')
     invalidateEstimate()
     const version = estimateVersion.current
     setEstimating(true)
     try {
-      const result = await api.estimateMemoryRun({ task_id: taskId, selections, mode: useRemoteMemory ? 'remote' : 'local' })
+      const result = await api.estimateMemoryRun({ task_id: extractTaskId, selections, mode: useRemoteMemory ? 'remote' : 'local' })
       if (version === estimateVersion.current) setEstimate(result)
     } catch (err) {
       if (version === estimateVersion.current) setEstimate({ error: String(err) })
@@ -238,7 +251,7 @@ export function Memories() {
   }
 
   async function startExtraction(useConfirmedSelection = false) {
-    if (!taskId) return alert('请先选择任务')
+    if (!extractTaskId) return alert('请先选择任务')
     const selections = buildSelections()
     if (!selections.length) return alert('请至少勾选一个会话')
     setSubmitting(true)
@@ -246,7 +259,7 @@ export function Memories() {
     setSourceDrift(null)
     try {
       const body: Record<string, unknown> = {
-        task_id: taskId,
+        task_id: extractTaskId,
         selections,
         mode: useRemoteMemory ? 'remote' : 'local',
         request_id: createRequestId(),
@@ -258,7 +271,8 @@ export function Memories() {
       }
       const run = await api.createMemoryRun(body)
       setActiveRun(run)
-      localStorage.setItem(RUN_STORAGE_KEY, JSON.stringify({ run_id: run.id, task_id: taskId }))
+      setExtract(false)
+      localStorage.setItem(RUN_STORAGE_KEY, JSON.stringify({ run_id: run.id, task_id: extractTaskId }))
       invalidateEstimate()
     } catch (err) {
       const parsed = parseApiError(err)
@@ -296,7 +310,8 @@ export function Memories() {
     try {
       const run = await api.retryMemoryRun(activeRun.id)
       setActiveRun(run)
-      localStorage.setItem(RUN_STORAGE_KEY, JSON.stringify({ run_id: run.id, task_id: taskId }))
+      setExtract(false)
+      localStorage.setItem(RUN_STORAGE_KEY, JSON.stringify({ run_id: run.id, task_id: extractTaskId }))
       setRunStatus('已重新排队')
     } catch (err) {
       setRunStatus(`重试失败：${err}`)
@@ -311,24 +326,48 @@ export function Memories() {
 
   useEffect(() => {
     if (!runActive || !activeRun?.id) return
+    let disposed = false
+    let pending = false
     const timer = setInterval(() => {
+      if (pending) return
+      pending = true
       api.memoryRun(activeRun.id).then((run) => {
+        if (disposed) return
         setActiveRun(run)
         if (['queued', 'running'].includes(run.status)) {
           const progress = run.progress ?? {}
           const batchText = progress.total_batches ? `${progress.batches ?? 0}/${progress.total_batches}` : `${progress.batches ?? 0}`
           setRunStatus(`提取进行中：${run.status}，批次 ${batchText}，候选 ${progress.candidates ?? 0}`)
         } else {
-          localStorage.removeItem(RUN_STORAGE_KEY)
+          setExtract(false)
           setRunStatus(`提取${runStatusLabel(run.status)}：候选 ${run.progress?.candidates ?? 0}，新增 ${run.progress?.new_memories ?? 0}${run.error ? `，${run.error}` : ''}`)
           refresh().catch(console.error)
         }
-      }).catch((err) => setRunStatus(`查询运行状态失败：${err}`))
+      }).catch((err) => { if (!disposed) setRunStatus(`查询运行状态失败：${err}`) })
+        .finally(() => { pending = false })
     }, 1000)
-    return () => clearInterval(timer)
+    return () => { disposed = true; clearInterval(timer) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRun?.id, activeRun?.status, runActive])
 
+  // Only retain indexes for the last result, never the candidate text.
+  const selectionKey = RUN_STORAGE_KEY + ':selection'
+  useEffect(() => {
+    if (!activeRun?.id) return
+    if (runActive) sessionStorage.removeItem(selectionKey)
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(selectionKey) || 'null')
+      setOmitted(new Set(saved?.id === activeRun.id ? saved.indexes : []))
+    } catch { setOmitted(new Set()) }
+  }, [activeRun?.id, runActive])
+
+  function updateSelection(next: Set<number>) {
+    setOmitted(next)
+    sessionStorage.setItem(selectionKey, JSON.stringify({ id: activeRun.id, indexes: [...next] }))
+  }
+
+  const candidates = useMemo(() => (activeRun?.batches ?? []).flatMap((b: any) => b.result?.candidates ?? []), [activeRun])
+  const included = candidates.filter((_: any, i: number) => !omitted.has(i))
   const conflicts = useMemo(() => selected?.conflicts ?? [], [selected])
   const mode = useRemoteMemory ? 'remote' : 'local'
 
@@ -336,34 +375,56 @@ export function Memories() {
     <div>
       <PageHeader
         eyebrow="Memory Review"
-        title="记忆复核"
-        subtitle="把用户确认过的事实、决定、约束和失败经验沉淀为带证据、可修订、可失效的记忆。"
-        actions={<button onClick={previewEstimate} disabled={estimating || runActive}>{estimating ? '估算中…' : '预览提取范围'}</button>}
+        title="记忆"
+        subtitle="从会话提取候选记忆，复核后可长期使用，也可以直接带入本次对话。"
+        actions={<button aria-expanded={extract} onClick={() => { if (!extract && !extractTaskId) setExtractTaskId(taskId); setExtract(!extract) }}>{extract ? '收起提取' : '从会话提取'}</button>}
       />
-      <div className="card filter-panel">
-        <select value={projectId} onChange={(event) => setProjectId(event.target.value)}>
-          <option value="">全部项目</option>
-          {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-        </select>
-        <select value={taskId} onChange={(event) => setTaskId(event.target.value)}>
-          <option value="">全部任务</option>
-          {tasks.map((task) => <option key={task.id} value={task.id}>{task.title}</option>)}
-        </select>
-        <select value={kind} onChange={(event) => setKind(event.target.value)}>
-          <option value="">全部类型</option>
-          {kinds.map((item) => <option key={item} value={item}>{item}</option>)}
-        </select>
-        <select value={state} onChange={(event) => setState(event.target.value)}>
-          <option value="">全部状态</option>
-          {states.map((item) => <option key={item} value={item}>{item}</option>)}
-        </select>
-        <input placeholder="搜索主题或内容" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && refresh()} />
-        <label className="check-row"><input type="checkbox" checked={useRemoteMemory} onChange={(event) => { setUseRemoteMemory(event.target.checked); invalidateEstimate() }} /> 本次使用远程提取</label>
-        <button className="secondary" onClick={refresh}>刷新</button>
-      </div>
-      {taskId && taskSessions.length > 0 && (
+      {(runActive || error || (runStatus && !activeRun)) && <div className="card flow-actions" role="status">
+        {error || runStatus || '正在提取记忆…'}
+        {runActive && <button className="secondary" onClick={cancelRun}>取消提取</button>}
+      </div>}
+      {activeRun && !runActive && !extract && <section className="card run-summary">
+        <div className="flow-actions">
+          <strong>最近提取 · {runStatusLabel(activeRun.status)}</strong>
+          <span>{included.length} / {candidates.length} 条已选</span>
+          {!!candidates.length && <HarnessButton primary title="提取结果 · 未复核" text={memoryMessage(included)}
+            projectId={activeRun.project_id || tasks.find((t) => t.id === activeRun.task_id)?.project_id} />}
+          {['failed', 'cancelled', 'partial'].includes(activeRun.status) && <button className="secondary" onClick={retryRun}>重试</button>}
+          <button className="secondary" onClick={() => { localStorage.removeItem(RUN_STORAGE_KEY); setActiveRun(null); setRunStatus('') }}>隐藏结果</button>
+        </div>
+        {activeRun.error && <p role="alert">{activeRun.error}</p>}
+        {!!candidates.length && <details><summary>选择要带入的内容 · 不改变记忆状态</summary>
+          <div className="flow-actions">
+            <button className="secondary" onClick={() => updateSelection(new Set())}>全选</button>
+            <button className="secondary" onClick={() => updateSelection(new Set(candidates.map((_: any, i: number) => i)))}>清空选择</button>
+          </div>
+          {candidates.map((item: any, i: number) => <label key={i} className="check-row">
+            <input type="checkbox" checked={!omitted.has(i)} onChange={() => {
+              const next = new Set(omitted)
+              if (next.has(i)) next.delete(i); else next.add(i)
+              updateSelection(next)
+            }} />{item.content}
+          </label>)}
+        </details>}
+      </section>}
+      {extract && <section className="card extract-panel">
+        <div className="flow-actions">
+          <strong>从任务会话提取</strong>
+          <select aria-label="提取任务" value={extractTaskId} onChange={(e) => setExtractTaskId(e.target.value)}>
+            <option value="">选择任务…</option>
+            {tasks.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+          </select>
+          <button className="secondary" onClick={() => navigateTo('History')}>从历史选段 →</button>
+        </div>
+        {!taskSessions.length && <p className="muted">{extractTaskId ? '这个任务还没有会话。' : '选择任务后可勾选会话。'}没有任务也可以从历史选段，加入画布后提取。</p>}
+      {extractTaskId && taskSessions.length > 0 && (
         <div className="card">
-          <div className="section-heading"><div><h2>提取范围</h2><p>勾选会话并可限定事件区间；远程模式：{mode}{estimate?.remote_allowed === false && mode === 'remote' ? '（当前项目未授权远程，将被拒绝）' : ''}</p></div></div>
+          <div className="flow-actions"><strong>已选 {checkedSessions.size} / {taskSessions.length} 个会话</strong>
+            <button className="secondary" onClick={() => {
+              setCheckedSessions(checkedSessions.size === taskSessions.length ? new Set() : new Set(taskSessions.map((item: any) => item.id)))
+              invalidateEstimate()
+            }}>{checkedSessions.size === taskSessions.length ? '清空选择' : '全选'}</button>
+          </div>
           <div className="source-list">
             {taskSessions.map((session: any) => {
               const checked = checkedSessions.has(session.id)
@@ -374,14 +435,17 @@ export function Memories() {
                   <input
                     type="checkbox"
                     checked={checked}
-                    onChange={() => { toggleSession(session.id); if (!sessionEvents[session.id]) void ensureSessionEvents(session.id) }}
+                    onChange={() => toggleSession(session.id)}
                     style={{ marginTop: 4 }}
                   />
                   <div className="source-item-main">
                     <strong>{session.title || session.id}</strong>
                     <span>{session.provider || 'agent'} · {session.status || ''}</span>
                     {checked && (
-                      <div className="inline-form">
+                      <details onToggle={(e) => { if (e.currentTarget.open) void ensureSessionEvents(session.id) }}>
+                        <summary>{range.start || range.end ? '已限定事件范围' : '全部事件 · 调整范围'}</summary>
+                        {!events && <small>正在加载事件…</small>}
+                        <div className="inline-form">
                         <select value={range.start ?? ''} onChange={(event) => setRange(session.id, { start: event.target.value || undefined })}>
                           <option value="">起始事件（默认第一条）</option>
                           {(events ?? []).map((event: any) => <option key={event.id} value={event.id}>{eventLabel(event)}</option>)}
@@ -391,28 +455,24 @@ export function Memories() {
                           {(events ?? []).map((event: any) => <option key={event.id} value={event.id}>{eventLabel(event)}</option>)}
                         </select>
                         {events && events.length >= 1000 && <span className="muted">仅加载前 1000 条事件</span>}
-                      </div>
+                        </div>
+                      </details>
                     )}
                   </div>
                 </div>
               )
             })}
           </div>
-          <div className="toolbar" style={{ marginTop: 10 }}>
-            <button onClick={() => startExtraction(false)} disabled={runActive || submitting || !checkedSessions.size || (useRemoteMemory && !estimate?.selection_id)}>
-              {runActive ? '提取进行中…' : submitting ? '正在提交…' : `开始${mode === 'remote' ? '远程' : '本地'}提取`}
-            </button>
-            {runActive && <button className="secondary" onClick={cancelRun}>取消</button>}
-            {activeRun && !runActive && ['failed', 'cancelled', 'partial'].includes(activeRun.status) && <button className="secondary" onClick={retryRun}>重试</button>}
+          <div className="flow-actions">
+            <label className="check-row"><input type="checkbox" checked={useRemoteMemory} onChange={(event) => { setUseRemoteMemory(event.target.checked); invalidateEstimate() }} />远程模型提取</label>
+            <button className="secondary" onClick={previewEstimate} disabled={!checkedSessions.size || estimating || runActive}>{estimating ? '正在估算…' : '预览范围与用量'}</button>
+            {!useRemoteMemory && <button onClick={() => startExtraction()} disabled={runActive || submitting || !checkedSessions.size}>{submitting ? '正在提交…' : '按本地规则提取'}</button>}
           </div>
-          {useRemoteMemory && !estimate?.selection_id && (
-            <p className="muted" style={{ marginTop: 6 }}>远程提取前请先点击「预览提取范围」确认发送的内容。</p>
-          )}
         </div>
       )}
       {estimate && !estimate.error && (
         <div className="card">
-          <div className="section-heading"><div><h2>提取预估</h2><p>实际发送前的范围与用量估算（{mode}）</p></div></div>
+          <div className="section-heading"><div><h2>提取预估</h2><p>{mode === 'remote' ? '请核对下方将要发送的内容' : '仅本地处理'}</p></div></div>
           <div className="source-list">
             {(estimate.selections ?? []).map((selection: any) => (
               <div className="source-item" key={selection.session_id}>
@@ -430,6 +490,7 @@ export function Memories() {
             合计 {estimate.totals?.events ?? 0} 条事件 / {formatNumber(estimate.totals?.est_tokens ?? 0)} tokens（估算）
             {estimate.remote_allowed === false && mode === 'remote' ? ' · 当前项目未授权远程处理' : ''}
           </p>
+          {useRemoteMemory && <button onClick={() => startExtraction()} disabled={!estimate.selection_id || estimate.remote_allowed === false || runActive || submitting}>确认范围并发送至远程模型</button>}
         </div>
       )}
       {estimate?.error && <div className="card muted">预估失败：{estimate.error}</div>}
@@ -445,19 +506,30 @@ export function Memories() {
           </div>
         </div>
       )}
-      {(runStatus || error) && <div className="card muted">{runStatus || error}</div>}
-      {activeRun && !runActive && (
-        <div className="card muted">
-          最近一次提取：{runStatusLabel(activeRun.status)} · {activeRun.progress?.candidates ?? 0} 候选 / {activeRun.progress?.new_memories ?? 0} 新增
-          {activeRun.progress?.candidates > 0 && <span style={{ marginLeft: 10 }}><HarnessButton title="本次提取的候选记忆 · 未复核"
-            text={memoryMessage((activeRun.batches ?? []).flatMap((batch: any) => batch.result?.candidates ?? []))}
-            projectId={activeRun.project_id || tasks.find((t) => t.id === activeRun.task_id)?.project_id} /></span>}
-          {['failed', 'cancelled', 'partial'].includes(activeRun.status) && <button className="secondary" style={{ marginLeft: 10 }} onClick={retryRun}>重试</button>}
-        </div>
-      )}
+      </section>}
+      <div className="card filter-panel">
+        <select value={projectId} onChange={(event) => { setProjectId(event.target.value); setTaskId('') }}>
+          <option value="">全部项目</option>
+          {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+        </select>
+        <select value={taskId} onChange={(event) => setTaskId(event.target.value)}>
+          <option value="">全部任务</option>
+          {tasks.filter((t) => !projectId || t.project_id === projectId).map((task) => <option key={task.id} value={task.id}>{task.title}</option>)}
+        </select>
+        <select value={kind} onChange={(event) => setKind(event.target.value)}>
+          <option value="">全部类型</option>
+          {kinds.map((item) => <option key={item} value={item}>{item}</option>)}
+        </select>
+        <select value={state} onChange={(event) => setState(event.target.value)}>
+          <option value="">全部状态</option>
+          {states.map((item) => <option key={item} value={item}>{item}</option>)}
+        </select>
+        <input placeholder="搜索主题或内容" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && refresh()} />
+        <button className="secondary" onClick={refresh}>刷新</button>
+      </div>
       <div className="split memory-split">
         <div className="card list">
-          {!items.length && <EmptyState text="暂无记忆。先在 Tasks 确认关联会话，再运行本地提取。" />}
+          {!items.length && <EmptyState text="暂无匹配的记忆。可调整筛选，或点击「从会话提取」。" />}
           {items.map((item) => (
             <button key={item.id} className={`row clickable ${selected?.id === item.id ? 'selected' : ''}`} onClick={() => selectMemory(item)}>
               <span className={`badge memory-state-${item.state}`}>{item.state}</span>

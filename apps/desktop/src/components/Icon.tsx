@@ -3,6 +3,7 @@ const paths = {
   History: 'M3 5v5h5 M3 10a9 9 0 1 1 1 7 M12 7v5l3 2',
   Tasks: 'M20 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h10 M8 11l4 4 9-11',
   Memories: 'M12 2 2 7l10 5 10-5z M2 12l10 5 10-5 M2 17l10 5 10-5',
+  Compression: 'M4 3h16M4 21h16M12 3v7m-4-4 4 4 4-4M12 21v-7m-4 4 4-4 4 4',
   Canvas: 'M3 3h7v6H3z M14 15h7v6h-7z M10 6h5q3 0 3 3v6 M6 9v6q0 3 3 3h5',
   Handoffs: 'M3 7h17l-4-4 M21 17H4l4 4',
   Reports: 'M4 20v-7 M12 20V4 M20 20V9',

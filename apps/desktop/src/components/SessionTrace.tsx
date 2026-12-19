@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { ProviderBadge } from './ProviderBadge'
 import { navigateTo } from '../navigation'
-import { queueCanvasItems, sha256Hex, utf16RangeToCodePointRange } from '../utils/canvasHandoff'
+import { LAST_CANVAS, type CanvasHandoffItem, queueCanvasItems, sha256Hex, utf16RangeToCodePointRange } from '../utils/canvasHandoff'
 
 type Category = 'message' | 'tool' | 'file' | 'error' | 'usage' | 'system'
 type Filter = 'focused' | 'messages' | 'tools' | 'files' | 'errors' | 'all'
@@ -350,6 +350,8 @@ function filterSpan(span: Span, filter: Filter): boolean {
 }
 
 interface CanvasTargetChoice {
+  collect: (item: CanvasHandoffItem) => void
+  items: CanvasHandoffItem[]
   target_mode: 'current' | 'new' | 'existing'
   target_canvas_id?: string
 }
@@ -373,7 +375,7 @@ async function addEventToCanvas(
     const slice = range.slice
     if (!slice.trim()) return
     const hash = await sha256Hex(range.slice)
-    queueCanvasItems([{
+    target?.collect({
       kind: 'excerpt',
       task_id: taskId,
       session_id: sessionId,
@@ -381,18 +383,17 @@ async function addEventToCanvas(
       ranges: { [eventId]: { start: range.start, end: range.end, hash } },
       label: `选段：${slice.replace(/\s+/g, ' ').slice(0, 24)}`,
       ...targetMeta,
-    }])
+    })
   } else {
-    queueCanvasItems([{
+    target?.collect({
       kind: 'excerpt',
       task_id: taskId,
       session_id: sessionId,
       event_ids: [eventId],
-      label: `${typeLabels[event.event_type] ?? event.event_type ?? '事件'}`,
+      label: `${typeLabels[event.event_type] ?? event.event_type ?? '事件'} · ${String(event.content_text ?? '').slice(0, 32)}`,
       ...targetMeta,
-    }])
+    })
   }
-  navigateTo('Canvas')
 }
 
 function EventDetail({ event, highlight, taskId, canvasTarget, projectId }: { event: any; highlight?: boolean; taskId?: string; canvasTarget?: CanvasTargetChoice; projectId?: string }) {
@@ -400,6 +401,7 @@ function EventDetail({ event, highlight, taskId, canvasTarget, projectId }: { ev
   const contentRef = useRef<HTMLPreElement>(null)
   const mouseUpCleanupRef = useRef<(() => void) | null>(null)
   const [selection, setSelection] = useState<{ start: number; end: number; slice: string; text: string } | null>(null)
+  const picked = canvasTarget?.items.some((item) => item.event_ids?.[0] === event.id && !item.ranges)
   const canAdd = Boolean(event?.id && event?.session_id)
 
   function captureSelection() {
@@ -442,7 +444,7 @@ function EventDetail({ event, highlight, taskId, canvasTarget, projectId }: { ev
         {event.model && <span>{event.model}</span>}
         <span>{formatTime(timeMs(event))}</span>
         {canAdd && (
-          <button className="secondary event-add-btn" onClick={() => void addEventToCanvas(event, undefined, taskId, canvasTarget, projectId)}>加入画布</button>
+          <button className="secondary event-add-btn" onClick={() => void addEventToCanvas(event, undefined, taskId, canvasTarget, projectId)} aria-pressed={picked}>{picked ? '已选整条 ✓' : '选这条'}</button>
         )}
       </div>
       {content ? (
@@ -464,7 +466,7 @@ function EventDetail({ event, highlight, taskId, canvasTarget, projectId }: { ev
           className="secondary event-add-btn"
           onClick={() => void addEventToCanvas(event, { start: selection.start, end: selection.end, slice: selection.slice }, taskId, canvasTarget, projectId)}
         >
-          选中片段加入画布（{selection.text.replace(/\s+/g, ' ').slice(0, 30)}…）
+          选取片段（{selection.text.replace(/\s+/g, ' ').slice(0, 30)}…）
         </button>
       )}
       <details className="payload-details">
@@ -549,25 +551,39 @@ function Metric({ label, value }: { label: string; value: string | number }) {
   )
 }
 
-export function SessionTrace({ session, events, usage, highlightEventIds, taskId }: { session: any; events: any[]; usage?: any; highlightEventIds?: string[]; taskId?: string }) {
+export function SessionTrace({ items, setItems, session, events, usage, highlightEventIds, taskId }: { items: CanvasHandoffItem[]; setItems: React.Dispatch<React.SetStateAction<CanvasHandoffItem[]>>; session: any; events: any[]; usage?: any; highlightEventIds?: string[]; taskId?: string }) {
   const [filter, setFilter] = useState<Filter>('focused')
   const [query, setQuery] = useState('')
   const [limit, setLimit] = useState(200)
   const [compactTimeline, setCompactTimeline] = useState(true)
-  const [targetMode, setTargetMode] = useState<'current' | 'new' | 'existing'>('current')
   const [targetCanvasId, setTargetCanvasId] = useState('')
   const [recentCanvases, setRecentCanvases] = useState<any[]>([])
-
+  const [tip, setTip] = useState('')
   useEffect(() => {
-    api.canvasesPage({ project_id: session?.project_id || undefined, limit: 20 })
-      .then((res) => setRecentCanvases(res?.items ?? []))
-      .catch(() => setRecentCanvases([]))
+    let active = true
+    const last = sessionStorage.getItem(LAST_CANVAS)
+    api.canvasesPage({ project_id: session?.project_id || undefined, limit: 100 })
+      .then((res) => {
+        if (!active) return
+        const rows = (res?.items ?? []).filter((row: any) => (row.project_id || '') === (session.project_id || ''))
+        setRecentCanvases(rows)
+        if (last && rows.some((c: any) => c.id === last)) setTargetCanvasId(last)
+      })
+      .catch(() => { if (active) setTip('画布列表加载失败，仍可新建画布') })
+    return () => { active = false }
   }, [session?.project_id])
 
-  const canvasTarget: CanvasTargetChoice = useMemo(
-    () => ({ target_mode: targetMode, target_canvas_id: targetMode === 'existing' ? targetCanvasId || undefined : undefined }),
-    [targetMode, targetCanvasId],
-  )
+  const canvasTarget: CanvasTargetChoice = {
+    items, target_mode: targetCanvasId ? 'existing' : 'new', target_canvas_id: targetCanvasId || undefined,
+    collect(item) {
+      const key = (x: CanvasHandoffItem) => JSON.stringify([x.event_ids, x.ranges])
+      setItems((list) => {
+        if (list.some((x) => key(x) === key(item))) return list.filter((x) => key(x) !== key(item))
+        const rest = list.filter((x) => x.event_ids?.[0] !== item.event_ids?.[0] || (x.ranges && item.ranges))
+        return [...rest, item]
+      })
+    },
+  }
   const spans = useMemo(() => buildSpans(events ?? []), [events])
   const filtered = useMemo(
     () => spans.filter((span) => filterSpan(span, filter) && matchesQuery(span, query)),
@@ -591,19 +607,13 @@ export function SessionTrace({ session, events, usage, highlightEventIds, taskId
 
   function addSessionToCanvas() {
     if (!session?.id) return
-    if (targetMode === 'existing' && !targetCanvasId) {
-      alert('请先选择目标画布')
-      return
-    }
-    queueCanvasItems([{
-      kind: 'session',
-      task_id: taskId || session?.task_ids?.[0],
-      project_id: session?.project_id || undefined,
-      session_id: session.id,
-      label: session.title || session.id,
-      target_mode: targetMode,
-      target_canvas_id: targetMode === 'existing' ? targetCanvasId : undefined,
-    }])
+    const selected: CanvasHandoffItem[] = items.length ? items : [{
+      kind: 'session', task_id: taskId || session?.task_ids?.[0],
+      project_id: session?.project_id, session_id: session.id, label: session.title || session.id,
+    }]
+    queueCanvasItems(selected.map((item) => ({
+      ...item, target_mode: canvasTarget.target_mode, target_canvas_id: canvasTarget.target_canvas_id,
+    })))
     navigateTo('Canvas')
   }
 
@@ -621,24 +631,21 @@ export function SessionTrace({ session, events, usage, highlightEventIds, taskId
         </div>
         <div className="session-hero-side">
           <div className={`session-status status-${session?.status ?? 'unknown'}`}>{session?.status ?? 'unknown'}</div>
-          {session?.id && (
-            <div className="toolbar">
-              <select value={targetMode} onChange={(event) => setTargetMode(event.target.value as 'current' | 'new' | 'existing')} title="选择加入目标画布">
-                <option value="current">加入当前画布</option>
-                <option value="new">加入新建画布</option>
-                <option value="existing">加入已有画布</option>
-              </select>
-              {targetMode === 'existing' && (
-                <select value={targetCanvasId} onChange={(event) => setTargetCanvasId(event.target.value)}>
-                  <option value="">选择已有画布…</option>
-                  {recentCanvases.map((c) => <option key={c.id} value={c.id}>{c.title} · r{c.current_revision}</option>)}
-                </select>
-              )}
-              <button className="secondary" onClick={addSessionToCanvas}>整个会话加入画布</button>
-            </div>
-          )}
         </div>
       </div>
+      {session?.id && <div className="pick-bar">
+        <div className="flow-actions">
+          <select aria-label="目标画布" value={targetCanvasId} onChange={(e) => setTargetCanvasId(e.target.value)}>
+            <option value="">新建独立画布</option>
+            {recentCanvases.map((c) => <option key={c.id} value={c.id}>{c.title}{c.id === sessionStorage.getItem(LAST_CANVAS) ? ' · 上次打开' : ''}</option>)}
+          </select>
+          <button disabled={items.length > 50} onClick={addSessionToCanvas}>{items.length ? '加入所选 ' + items.length + ' 项' : '加入整个会话'} →</button>
+          {!!items.length && <button className="secondary" onClick={() => setItems([])}>清空</button>}
+        </div>
+        <small role="status">{tip || (items.length > 50 ? '一次最多加入 50 项，请减少选择' : items.length ? '再次点击可取消选择。整条和片段互相替换。' : '展开事件可多选，拖选文字可只取一段。')}</small>
+        {!!items.length && <details><summary>检查已选内容</summary>{items.map((item, index) =>
+          <button className="secondary" key={index} onClick={() => canvasTarget.collect(item)}>{item.label} ×</button>)}</details>}
+      </div>}
 
       <div className="trace-metrics">
         <Metric label="执行片段" value={spans.length} />

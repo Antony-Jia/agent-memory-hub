@@ -303,6 +303,11 @@ def test_stage2_structured_attempts_textless_tool_error_and_budget(tmp_path):
             ),
         ],
     )
+    from services.core.api.compression import Compression, Selection
+    preview = Compression(store, None).prepare(Selection(sessions=[s1], purpose="context"))
+    assert "exit_code=1" in preview["text"] and "missing table" in preview["text"]
+    assert not preview["allowed"]
+
     events, _cov = store.materialize_session_events(s1)
     # Textless tool.error must NOT be filtered out by segment_events
     segments, coverage = segment_events(events)
@@ -1002,3 +1007,68 @@ def test_redacted_model_quote_keeps_event_without_invented_offsets(tmp_path):
     evidence = result["evidence"][0]
     assert evidence["event_id"] == event["id"] and evidence["quote"] == quote
     assert evidence["start_offset"] is None and evidence["end_offset"] is None
+
+
+def test_manual_compression_isolated_archive_and_run(tmp_path, monkeypatch):
+    from services.core.api.compression import Compression, Execution, Selection
+
+    store, _, p1, _, sid, other, _ = _seed_projects(tmp_path)
+    monkeypatch.setenv("AMH_OPENCODE_ENABLED", "1")
+    store.set_setting("project_policies", {p1: {"allow_remote": True}})
+    def event(n, text):
+        return AgentEvent(source="pi", source_session_id="s1", sequence_no=n, timestamp=datetime.now(timezone.utc),
+                          type="user.message", actor="user", payload={"content": text})
+    store.insert_events(sid, [event(1, "最初采用 A"), event(2, "改为 B")])
+    llm = FakeLLM([{"content": "最终采用 B"}])
+    engine = Compression(store, llm)
+    body = Selection(sessions=[sid], purpose="memory")
+    plan = engine.prepare(body)
+    assert plan["allowed"] and not llm.calls and "改为 B" in plan["text"]
+    with pytest.raises(ValueError):
+        engine.prepare(Selection(sessions=[sid, other], purpose="context"))
+    request = Execution(**body.model_dump(), fingerprint=plan["fingerprint"])
+    assert engine.execute(request)["content"] == "最终采用 B"
+    assert len(llm.calls) == 1 and engine.history() == []
+    store.set_setting("project_policies", {})
+    with pytest.raises(PermissionError):
+        engine.execute(request)
+    store.insert_events(sid, [event(3, "后来改为 C")])
+    with pytest.raises(ValueError, match="SOURCE_CHANGED"):
+        engine.execute(request)
+    assert len(llm.calls) == 1
+    app = create_app(store, auth_enabled=False)
+    with TestClient(app) as client:
+        url = "/api/v1/compression"
+        response = client.post(url + "/preview", json=dict(sessions=[sid], purpose="capability", start=2, end=2))
+        assert response.status_code == 200
+        assert "改为 B" in response.json()["text"] and "最初" not in response.json()["text"]
+        snapshot = dict(title="副本", purpose="memory", source=sid, model="manual", content="内容", fingerprint=plan["fingerprint"])
+        keys = [client.post(url + "/copies", json=snapshot).json()["id"] for _ in range(2)]
+        assert keys[0] != keys[1]
+        assert client.get(url + "/copies/" + keys[0]).json() == snapshot
+        assert len(client.get(url + "/copies").json()) == 2
+        assert store.conn.execute("SELECT count(*) FROM memories").fetchone()[0] == 0
+        assert store.session_event_count(sid) == 3
+
+
+def test_manual_compression_multibatch_and_canvas(tmp_path, monkeypatch):
+    from services.core.api.compression import Compression, Execution, Selection
+    import services.core.api.compression as compression
+
+    store, _, p1, *_ = _seed_projects(tmp_path)
+    monkeypatch.setenv("AMH_OPENCODE_ENABLED", "1")
+    monkeypatch.setattr(compression, "CHUNK", 20)
+    store.set_setting("project_policies", {p1: {"allow_remote": True}})
+    canvas = CanvasEngine(store).create_canvas(title="材料", project_id=p1, graph=CanvasGraph(
+        nodes=[CanvasNode(id="a", type="note", data={"text": "a" * 25}), CanvasNode(id="b", type="context"),
+               CanvasNode(id="c", type="note", data={"text": "未连接"})],
+        edges=[CanvasEdge(source="a", target="b")]))
+    llm = FakeLLM([{"content": "曾经失败"}, {"content": "纠正成功"}, {"content": "已修复"}])
+    engine = Compression(store, llm)
+    body = Selection(canvas_id=canvas["id"], output_id="b", purpose="context")
+    before = store.conn.total_changes
+    plan = engine.prepare(body)
+    assert "未连接" not in plan["text"] and plan["calls"] == 3
+    assert engine.execute(Execution(**body.model_dump(), fingerprint=plan["fingerprint"]))["content"] == "已修复"
+    assert "曾经失败" in llm.calls[-1]["user"] and "纠正成功" in llm.calls[-1]["user"]
+    assert store.conn.total_changes == before

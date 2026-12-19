@@ -622,3 +622,67 @@ pre {
   .canvas-workspace { grid-template-columns: minmax(0, 1fr); }
   .canvas-pane-left { max-height: 260px; }
 }
+
+/* Keep the next action next to the selected material. */
+.flow-actions, .harness-choice { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.flow-actions select { max-width: min(310px, 100%); }
+.flow-editor { width:min(480px,90vw); background:var(--panel); color:var(--strong); border:1px solid var(--line); border-radius:16px; padding:22px; margin:auto; }
+.flow-editor::backdrop { background:#090912a8; }
+.flow-editor form, .flow-start, .run-summary, .extract-panel { display:grid; gap:14px; }
+.flow-editor .flow-actions { justify-content:flex-end; }
+.flow-editor textarea { resize:vertical; }
+.flow-editor h2, .flow-start h2 { font-size:19px; font-weight:650; }
+.flow-start { text-align:center; justify-items:center; }
+.flow-start p, .flow-options, .pick-bar small, .run-summary summary, .extract-panel summary { color:var(--muted); font-size:13px; }
+.flow-options[open] { display:block; }
+.flow-options[open] > * + * { margin-top:10px; }
+.flow-options summary, .run-summary summary, .extract-panel summary { padding-block:5px; }
+.flow-actions button, .pick-bar select { min-height:32px; }
+.pick-bar { position:sticky; z-index:4; top:0; padding:10px 0; display:grid; gap:6px; background:var(--panel); border-bottom:1px solid var(--line); }
+.pick-bar select { flex:1; }
+.pick-bar details { max-height:150px; overflow:auto; }
+.pick-bar details button { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; max-width:220px; margin:4px; }
+.event-add-btn[aria-pressed=true], .agent-options button[aria-pressed=true]:enabled { color:var(--accent); background:var(--selected); border-color:var(--accent); }
+.extract-panel .source-list { max-height:32vh; overflow:auto; }
+.extract-panel .card { margin:0; background:var(--bg); }
+.extract-panel .inline-form select { min-width:0; flex:1; }
+.run-summary { border-color:var(--accent); }
+.run-summary details { max-height:32vh; overflow:auto; }
+.run-summary .check-row { display:flex; align-items:flex-start; white-space:normal; overflow-wrap:anywhere; padding:8px; }
+.run-summary .check-row:hover { background:var(--hover); }
+.run-summary input { flex:none; }
+.run-summary .flow-actions > strong { color:var(--strong); }
+.run-summary .flow-actions > span { margin-right:auto; color:var(--muted); }
+.canvas-topbar-left { flex:1 1 282px; }
+.canvas-topbar .canvas-select-main { width:184px; }
+.canvas-topbar button { padding-inline:9px; }
+.canvas-workspace { grid-template-columns:clamp(208px,18vw,280px) minmax(0,1fr) clamp(262px,23vw,340px); gap:10px; }
+.canvas-workspace[data-sources=false] { grid-template-columns:minmax(0,1fr) clamp(262px,23vw,340px); }
+.canvas-workspace[data-sources=false] .canvas-pane-left { display:none; }
+.canvas-pane-right { grid-column:auto; }
+.canvas-floating-toolbar { max-width:calc(100% - 24px); flex-wrap:wrap; margin:12px; }
+.canvas-floating-toolbar button { padding-inline:7px; }
+.canvas-floating-toast { max-width:calc(100% - 24px); white-space:normal; overflow-wrap:anywhere; }
+.canvas-add-btn { width:30px; height:30px; }
+.canvas-tab, .canvas-tabs button { padding-inline:5px; white-space:nowrap; }
+.canvas-pane .canvas-btn-row button { padding-inline:4px; }
+.canvas-panel-stack .canvas-field-grid { gap:7px; }
+.canvas-pane .canvas-mini-tag { max-width:90px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.canvas-panel-stack .canvas-subcard { overflow-wrap:anywhere; }
+.canvas-stage .react-flow__node { cursor:grab; }
+.canvas-stage .react-flow__node.dragging { cursor:grabbing; }
+.canvas-stage .react-flow__node:focus-visible, button:focus-visible, summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@media (min-width: 900px) {
+  .canvas-stage { min-height:0; }
+  .canvas-workspace { height:0; }
+  .shell:has(.canvas-studio) .content { padding:16px; }
+  .canvas-studio { height:calc(100vh - 32px); min-height:500px; }
+}
+@media (max-width: 900px) {
+  .canvas-workspace, .canvas-workspace[data-sources=false] { display:flex; flex-direction:column; overflow:auto; }
+  .canvas-pane { flex:none; max-height:420px; }
+  .canvas-pane-left { max-height:240px; }
+}
+
+.run-summary, .extract-panel { margin-bottom:16px; }
+.extract-panel .source-list { margin-bottom:12px; }

@@ -73,6 +73,38 @@ fn binary(agent: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 #[tauri::command]
+pub async fn harness_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            // Fixed script, no paths or user input are interpolated.
+            let output = Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    r#"POSIX path of (choose folder with prompt "选择 Agent 工作目录")"#,
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if output.status.success() {
+                Ok(Some(
+                    String::from_utf8_lossy(&output.stdout)
+                        .trim_end_matches('\n')
+                        .to_owned(),
+                ))
+            } else if String::from_utf8_lossy(&output.stderr).contains("-128") {
+                Ok(None)
+            } else {
+                Err("无法选择工作目录".into())
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("请手动填写绝对路径".into())
+}
+
+#[tauri::command]
 pub fn harness_available() -> Vec<&'static str> {
     let dirs = paths();
     AGENTS

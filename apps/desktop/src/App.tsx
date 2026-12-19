@@ -2,6 +2,7 @@ import { HarnessProvider } from './components/Harness'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Layout } from './components/Layout'
 import { Dashboard } from './pages/Dashboard'
+import { Compression } from './pages/Compression'
 import { Canvas } from './pages/Canvas'
 import { Handoffs } from './pages/Handoffs'
 import { History } from './pages/History'
@@ -24,6 +25,7 @@ export default function App() {
 }
 
 function Workspace() {
+  const [compressionOpened, setCompressionOpened] = useState(false)
   const [page, setPage] = useState('Dashboard')
   const [canvasSaveStatus, setCanvasSaveStatus] = useState<CanvasSaveStatus>('idle')
   const canvasGuardRef = useRef<CanvasNavigationGuard | null>(null)
@@ -48,6 +50,7 @@ function Workspace() {
         navigatingRef.current = false
       }
     }
+    if (target === 'Compression') setCompressionOpened(true)
     setPage(target)
   }, [page])
 
@@ -72,6 +75,7 @@ function Workspace() {
       canvasDirty={page === 'Canvas' && ['dirty', 'saving', 'error', 'conflict'].includes(canvasSaveStatus)}
     >
       {page === 'Dashboard' && <Dashboard />}
+      {compressionOpened && <div hidden={page !== 'Compression'}><Compression active={page === 'Compression'} /></div>}
       {page === 'History' && <History />}
       {page === 'Tasks' && <Tasks />}
       {page === 'Memories' && <Memories />}

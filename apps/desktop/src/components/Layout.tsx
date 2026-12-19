@@ -1,10 +1,10 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 
 import { Icon, type IconName } from './Icon'
 
 const groups = [
-  { title: '工作区', items: [['Dashboard', '工作概览'], ['History', '会话历史'], ['Tasks', '任务管理'], ['Memories', '记忆复核']] },
-  { title: '上下文', items: [['Canvas', '交接画布'], ['Handoffs', '交接记录']] },
+  { title: '工作区', items: [['Dashboard', '工作概览'], ['History', '会话历史'], ['Tasks', '任务管理'], ['Memories', '记忆']] },
+  { title: '上下文', items: [['Compression', '手动压缩'], ['Canvas', '交接画布'], ['Handoffs', '交接记录']] },
   { title: '管理', items: [['Reports', '使用报告'], ['Sources', '数据源'], ['Settings', '设置']] },
 ] as const
 
@@ -16,6 +16,8 @@ function initialTheme(): ThemeMode {
 }
 
 export function Layout({ page, onNavigate, canvasDirty, children }: { page: string; onNavigate: (page: string) => void; canvasDirty?: boolean; children: ReactNode }) {
+  const content = useRef<HTMLElement>(null)
+  useLayoutEffect(() => { content.current?.scrollTo(0, 0) }, [page])
   const [theme, setTheme] = useState<ThemeMode>(initialTheme)
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -53,7 +55,7 @@ export function Layout({ page, onNavigate, canvasDirty, children }: { page: stri
           </div>
         </div>
       </aside>
-      <main key={page} className="content">{children}</main>
+      <main ref={content} className="content">{children}</main>
     </div>
   )
 }

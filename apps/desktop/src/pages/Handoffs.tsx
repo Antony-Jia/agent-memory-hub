@@ -25,6 +25,7 @@ function DiffColumn({ title, added, removed }: { title: string; added?: any[]; r
 }
 
 export function Handoffs() {
+  const [feedback, setFeedback] = useState('')
   const [items, setItems] = useState<any[]>([])
   const [selected, setSelected] = useState<any>()
   const [compareA, setCompareA] = useState('')
@@ -48,7 +49,7 @@ export function Handoffs() {
   async function copyPrompt(id: string) {
     const text = await api.handoffPrompt(id)
     await navigator.clipboard.writeText(text)
-    alert('交接 Prompt 已复制')
+    setFeedback('已复制交接消息')
   }
   async function exportSelected(id: string) {
     setExports(await api.exportHandoff(id))
@@ -113,7 +114,7 @@ export function Handoffs() {
           {items.map((item) => {
             const provider = item.content_json?.source_sessions?.[0]?.provider || item.target_agent
             return (
-              <button className={`row clickable handoff-list-row provider-row ${providerClass(provider, 'provider-row')} ${selected?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => { setSelected(item); setExports(undefined) }}>
+              <button className={`row clickable handoff-list-row provider-row ${providerClass(provider, 'provider-row')} ${selected?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => { setSelected(item); setExports(undefined); setFeedback('') }}>
                 <ProviderBadge value={provider} />
                 <div className="row-main">
                   <strong>{item.content_json?.task?.title || item.content_json?.canvas?.title || '独立画布快照'}</strong>
@@ -129,11 +130,12 @@ export function Handoffs() {
           {selected && (
             <>
               <div className="toolbar">
-                <HarnessButton title="交接快照" text={selected.content_markdown} target={selected.target_agent}
+                <HarnessButton primary title="交接快照" text={selected.content_markdown} target={selected.target_agent}
                   projectId={selected.project_id || tasks.find((t) => t.id === selected.task_id)?.project_id} />
-                <button onClick={() => copyPrompt(selected.id)}>复制交接 Prompt</button>
+                <button className="secondary" onClick={() => copyPrompt(selected.id).catch(() => setFeedback('复制失败，请手动选择正文'))}>复制交接消息</button>
                 <button className="secondary" onClick={() => exportSelected(selected.id)}>导出 JSON/Markdown</button>
               </div>
+              {feedback && <p role="status">{feedback}</p>}
               {exports && <div className="export-paths">JSON：{exports.json}<br />Markdown：{exports.markdown}</div>}
               {(selected.content_json?.source_sessions ?? []).filter((session: any) => session.resume_command).map((session: any) => (
                 <div className={`row provider-row ${providerClass(session.provider, 'provider-row')}`} key={session.session_id}>
