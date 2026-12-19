@@ -8,12 +8,14 @@ from datetime import datetime
 
 class ContextPackage(BaseModel):
     version: int = 1
-    task: dict[str, Any]
+    task: dict[str, Any] = Field(default_factory=dict)
+    canvas: dict[str, Any] = Field(default_factory=dict)
     project: dict[str, Any] = Field(default_factory=dict)
     completed: list[str] = Field(default_factory=list)
     decisions: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
     failed_attempts: list[str] = Field(default_factory=list)
+    attempts: list[dict[str, Any]] = Field(default_factory=list)
     pending: list[str] = Field(default_factory=list)
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
     source_sessions: list[dict[str, Any]] = Field(default_factory=list)
@@ -36,7 +38,8 @@ class ContextPackage(BaseModel):
 
 class HandoffRecord(BaseModel):
     id: str | None = None
-    task_id: str
+    task_id: str | None = None
+    project_id: str | None = None
     source_session_id: str | None = None
     target_agent: str | None = None
     package_version: int = 1

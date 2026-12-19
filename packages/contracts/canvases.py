@@ -36,3 +36,20 @@ class CanvasSaveRequest(BaseModel):
     edges: list[CanvasEdge] = Field(default_factory=list)
     viewport: dict[str, Any] = Field(default_factory=dict)
     title: str | None = None
+    project_id: str | None = None
+
+
+class CanvasCreateTaskInput(BaseModel):
+    title: str
+    objective: str | None = None
+    project_id: str | None = None
+    session_ids: list[str] = Field(default_factory=list)
+
+
+class CanvasAssociationRequest(BaseModel):
+    base_revision: int
+    task_id: str | None = None
+    create_task: CanvasCreateTaskInput | None = None
+    detach: bool = False
+    remove_invalid_refs: bool = False
+    request_id: str | None = None

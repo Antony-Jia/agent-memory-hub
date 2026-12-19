@@ -4,6 +4,8 @@ Local-first 的 Agent 工作历史统一管理台，目标是把 Pi、Antigravit
 
 当前实现覆盖 [v0.2～v0.5 开发设计与验收计划](docs/development-v0.2-v0.5.md) 的主线能力：长会话分页、候选关联复核、记忆提取/裁决、交接画布、预算预览与快照版本，以及 19 个 stdio MCP 工具。真实模型质量和 20 个真实任务的产品验证仍需按该文档继续执行。
 
+下一阶段设计见[独立画布与大模型协同压缩开发方案](docs/canvas-and-compression.md)，涵盖任务可选的画布、记忆压缩、操作交接和无向量模型的用途标签检索。该方案尚未实现。
+
 后续修复与验收见 [v0.5.1～v0.5.3 技术改进计划](docs/improvement-v0.5.1-v0.5.3.md)，优先处理远程授权、项目隔离、画布排除和交接证据。
 
 本仓库按照 `jobs.md` 的第一阶段设计实现：
@@ -211,7 +213,7 @@ AMH_OPENCODE_ENABLED=1
 
 行为说明：
 
-- 手动生成 Context Handoff 时优先调用 OpenCode 提取 completed / pending / decisions / constraints / failed attempts / next action。
+- REST 手动生成 Context Handoff 默认使用本地规则。显式指定 `use_llm=true` 且通过授权后，可调用 OpenCode 提取 completed / pending / decisions / constraints / failed attempts / next action。
 - 客户端按 OpenCode 要求发送稳定 `x-opencode-session`（按任务 ID 派生）和 `agent-memory-hub/0.5` User-Agent。
 - 调用失败、未配置密钥或返回格式异常时自动回退到本地规则提取，不会阻断交接包生成。
 - 自动周期检查点始终使用本地规则，不会因后台任务产生远程模型调用。

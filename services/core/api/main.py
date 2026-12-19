@@ -14,10 +14,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
-from packages.contracts.canvases import CanvasGraph, CanvasSaveRequest
+from packages.contracts.canvases import CanvasAssociationRequest, CanvasGraph, CanvasSaveRequest
 from packages.contracts.contexts import ContextCommitRequest, ContextPreviewRequest
 from packages.contracts.events import utcnow
 from packages.contracts.memories import MemoryReviewRequest, MemoryRunRequest
+from packages.contracts.tags import TagCreateRequest, TagReviewRequest, TagSuggestRequest
 from packages.contracts.tasks import Task
 from services.core.canvas_engine.engine import CanvasEngine, CanvasError, stable_hash
 from services.core.collector.service import CollectorService
@@ -28,9 +29,10 @@ from services.core.database.store import SQLiteStore, resolve_db_path
 from services.core.intelligence.branches import build_branch_tree
 from services.core.logging_config import configure_logging
 from services.core.llm import OpenCodeError
-from services.core.llm.policy import remote_denial
+from services.core.llm.policy import remote_denial, remote_denial_for_scope
 from services.core.memory_engine.engine import MemoryEngine
 from services.core.report_engine.engine import ReportEngine
+from services.core.tag_engine.service import TagError, TagService
 from services.core.task_engine.engine import TaskEngine
 
 from .security import load_or_create_instance_id, load_or_create_token
@@ -158,6 +160,10 @@ class MemoryCreateRequest(BaseModel):
     subject: str
     content: str
     reason: str | None = None
+    applies_when: str | None = None
+    future_effect: str | None = None
+    rationale: str | None = None
+    supersedes_candidate: str | None = None
     evidence: list[dict[str, Any]] = Field(default_factory=list)
     expires_at: str | None = None
     request_id: str | None = None
@@ -166,6 +172,10 @@ class MemoryCreateRequest(BaseModel):
 class MemoryPatchRequest(BaseModel):
     content: str | None = None
     reason: str | None = None
+    applies_when: str | None = None
+    future_effect: str | None = None
+    rationale: str | None = None
+    supersedes_candidate: str | None = None
     scope: str | None = None
     scope_id: str | None = None
     kind: str | None = None
@@ -175,8 +185,9 @@ class MemoryPatchRequest(BaseModel):
 
 
 class CanvasCreateRequest(BaseModel):
-    task_id: str
-    title: str
+    task_id: str | None = None
+    project_id: str | None = None
+    title: str = "未命名画布"
     graph: CanvasGraph | None = None
 
 
@@ -193,7 +204,7 @@ def error_response(exc: Exception) -> HTTPException:
     code = getattr(exc, "code", None) or (str(exc).split(":", 1)[0] if ":" in str(exc) else "INVALID_ARGUMENT")
     detail = str(exc)
     status = 422
-    if code in {"STALE_CURSOR", "STALE_PREVIEW", "REVISION_CONFLICT", "UNRESOLVED_CONFLICT", "SOURCE_CHANGED", "REQUEST_IN_FLIGHT", "STALE_SELECTION", "SELECTION_CHANGED"}:
+    if code in {"STALE_CURSOR", "STALE_PREVIEW", "REVISION_CONFLICT", "UNRESOLVED_CONFLICT", "SOURCE_CHANGED", "REQUEST_IN_FLIGHT", "STALE_SELECTION", "SELECTION_CHANGED", "INVALID_REFS_ON_ASSOCIATION"}:
         status = 409
     elif code == "RESPONSE_TOO_LARGE":
         status = 413
@@ -201,7 +212,7 @@ def error_response(exc: Exception) -> HTTPException:
         status = 403
     elif code == "STORE_BUSY":
         status = 503
-    elif isinstance(exc, (CanvasError, ContextError, ValueError)):
+    elif isinstance(exc, (CanvasError, ContextError, TagError, ValueError)):
         status = 422 if code not in {"REVISION_CONFLICT"} else 409
     return HTTPException(status_code=status, detail={"code": code, "message": detail, "details": getattr(exc, "details", {})})
 
@@ -219,6 +230,7 @@ def create_app(
     memories = MemoryEngine(store, llm=context.llm)
     canvases = CanvasEngine(store)
     previews = ContextPreviewService(store)
+    tags = TagService(store, llm=context.llm)
     # Orphaned async work from a previous process must not stay queued/running
     # forever, and in-flight idempotency reservations die with the process.
     with store._lock, store.conn:
@@ -251,6 +263,7 @@ def create_app(
     app.state.canvas_engine = canvases
     app.state.context_previews = previews
     app.state.previews = previews
+    app.state.tag_service = tags
 
     app.add_middleware(
         CORSMiddleware,
@@ -467,8 +480,16 @@ def create_app(
         return store.list_projects_detailed(query=query, limit=limit)
 
     @app.get("/api/v1/tasks", dependencies=[Depends(authenticate)])
-    def list_tasks(status: str | None = None, project_id: str | None = None, limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
-        return store.list_tasks(status=status, project_id=project_id, limit=limit)
+    def list_tasks(
+        status: str | None = None, project_id: str | None = None,
+        limit: int = Query(100, ge=1, le=500), include_tags: bool = False,
+    ) -> list[dict[str, Any]]:
+        rows = store.list_tasks(status=status, project_id=project_id, limit=limit)
+        if include_tags:
+            bindings = tags.list_object_tags_batch("task", [row["id"] for row in rows])
+            for row in rows:
+                row["tags"] = bindings[row["id"]]
+        return rows
 
     @app.post("/api/v1/tasks", dependencies=[Depends(authenticate)])
     def create_task(body: CreateTaskRequest) -> dict[str, Any]:
@@ -617,11 +638,20 @@ def create_app(
     @app.get("/api/v1/handoffs", dependencies=[Depends(authenticate)])
     def list_handoffs(
         task_id: str | None = None,
+        canvas_id: str | None = None,
+        project_id: str | None = None,
         kind: str | None = None,
         output_node_id: str | None = None,
         limit: int = Query(100, ge=1, le=500),
     ) -> list[dict[str, Any]]:
-        return store.list_handoffs(task_id=task_id, kind=kind, output_node_id=output_node_id, limit=limit)
+        return store.list_handoffs(
+            task_id=task_id,
+            canvas_id=canvas_id,
+            project_id=project_id,
+            kind=kind,
+            output_node_id=output_node_id,
+            limit=limit,
+        )
 
     @app.get("/api/v1/handoffs/compare", dependencies=[Depends(authenticate)])
     def compare_handoffs(a: str, b: str) -> dict[str, Any]:
@@ -689,9 +719,14 @@ def create_app(
 
     @app.post("/api/v1/memory-runs", dependencies=[Depends(authenticate)], status_code=202)
     def create_memory_run(body: MemoryRunRequest) -> dict[str, Any]:
-        task = store.get_task(body.task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="task not found")
+        is_canvas = bool(body.canvas_id or body.canvas_revision is not None or body.output_node_id)
+        task: dict[str, Any] | None = None
+        if not is_canvas:
+            if not body.task_id:
+                raise HTTPException(status_code=422, detail={"code": "INVALID_ARGUMENT", "message": "task_id or canvas output is required"})
+            task = store.get_task(body.task_id)
+            if not task:
+                raise HTTPException(status_code=404, detail="task not found")
         input_hash = stable_hash(body.model_dump(mode="json"))
         claim_id: str | None = None
         claim_saved = False
@@ -708,13 +743,30 @@ def create_app(
                 raise HTTPException(status_code=409, detail={"code": "REQUEST_IN_FLIGHT", "message": "request_id is already being processed"})
             else:
                 claim_id = body.request_id
+
+        def _check_remote() -> bool:
+            if is_canvas:
+                canvas = canvases.get_canvas(str(body.canvas_id), body.canvas_revision)
+                if not canvas:
+                    return False
+                resolved = canvases.resolve_output_sources(
+                    str(body.canvas_id), int(body.canvas_revision or 0), str(body.output_node_id)
+                )
+                return remote_denial_for_scope(
+                    store,
+                    resolved.get("project_id"),
+                    source_project_ids=resolved.get("source_project_ids") or (),
+                    require_attributed_sources=True,
+                ) is None
+            return remote_allowed(task or {})
+
         try:
-            run = memories.start_run(body, remote_allowed=lambda: remote_allowed(task))
-            if claim_id:
+            run = memories.start_run(body, remote_allowed=_check_remote)
+            if claim_id and run.get("id"):
                 store.save_request_key("memory-run", claim_id, input_hash, run["id"])
                 claim_saved = True
             return run
-        except (KeyError, PermissionError, ValueError) as exc:
+        except (KeyError, PermissionError, ValueError, CanvasError) as exc:
             raise error_response(exc) from exc
         finally:
             if claim_id and not claim_saved:
@@ -722,14 +774,26 @@ def create_app(
 
     @app.post("/api/v1/memory-runs/estimate", dependencies=[Depends(authenticate)])
     def estimate_memory_run(body: MemoryRunRequest) -> dict[str, Any]:
-        task = store.get_task(body.task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="task not found")
+        is_canvas = bool(body.canvas_id or body.canvas_revision is not None or body.output_node_id)
+        task: dict[str, Any] | None = None
+        if not is_canvas:
+            if not body.task_id:
+                raise HTTPException(status_code=422, detail={"code": "INVALID_ARGUMENT", "message": "task_id or canvas output is required"})
+            task = store.get_task(body.task_id)
+            if not task:
+                raise HTTPException(status_code=404, detail="task not found")
         try:
             result = memories.estimate_run(body)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, CanvasError) as exc:
             raise error_response(exc) from exc
-        result["remote_allowed"] = remote_allowed(task)
+        if is_canvas:
+            result["remote_allowed"] = remote_denial_for_scope(
+                store,
+                result.get("project_id"),
+                require_attributed_sources=True,
+            ) is None
+        else:
+            result["remote_allowed"] = remote_allowed(task or {})
         return result
 
     @app.get("/api/v1/memory-runs/{run_id}", dependencies=[Depends(authenticate)])
@@ -752,6 +816,15 @@ def create_app(
             existing = memories.get_run(run_id)
             if not existing:
                 raise KeyError("memory run not found")
+            if existing.get("canvas_id"):
+                return memories.retry_run(
+                    run_id,
+                    remote_allowed=lambda: remote_denial_for_scope(
+                        store,
+                        existing.get("project_id"),
+                        require_attributed_sources=True,
+                    ) is None,
+                )
             task = store.get_task(existing["task_id"]) or {}
             return memories.retry_run(run_id, remote_allowed=lambda: remote_allowed(task))
         except (KeyError, ValueError, PermissionError) as exc:
@@ -830,15 +903,42 @@ def create_app(
     @app.post("/api/v1/canvases", dependencies=[Depends(authenticate)], status_code=201)
     def create_canvas(body: CanvasCreateRequest) -> dict[str, Any]:
         try:
-            return canvases.create_canvas(body.task_id, body.title, body.graph)
+            return canvases.create_canvas(body.task_id, body.title, body.graph, project_id=body.project_id)
         except (KeyError, CanvasError, ValueError) as exc:
             raise error_response(exc) from exc
 
     @app.get("/api/v1/canvases", dependencies=[Depends(authenticate)])
-    def list_canvases(task_id: str, limit: int = Query(20, ge=1, le=100)) -> list[dict[str, Any]]:
-        if not store.get_task(task_id):
+    def list_canvases(
+        task_id: str | None = None,
+        project_id: str | None = None,
+        unassociated: bool = False,
+        q: str | None = None,
+        limit: int = Query(20, ge=1, le=100),
+    ) -> list[dict[str, Any]]:
+        if task_id and not store.get_task(task_id):
             raise HTTPException(status_code=404, detail="task not found")
-        return canvases.list_canvases(task_id, limit=limit)
+        return canvases.list_canvases(task_id=task_id, project_id=project_id, unassociated=unassociated, query=q, limit=limit)
+
+    @app.get("/api/v1/canvases/page", dependencies=[Depends(authenticate)])
+    def canvases_page(
+        task_id: str | None = None,
+        project_id: str | None = None,
+        unassociated: bool = False,
+        q: str | None = None,
+        limit: int = Query(20, ge=1, le=100),
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return canvases.canvas_page(
+                task_id=task_id,
+                project_id=project_id,
+                unassociated=unassociated,
+                query=q,
+                limit=limit,
+                cursor=cursor,
+            )
+        except (KeyError, CanvasError, ValueError) as exc:
+            raise error_response(exc) from exc
 
     @app.get("/api/v1/canvases/{canvas_id}", dependencies=[Depends(authenticate)])
     def get_canvas(canvas_id: str, revision: int | None = None) -> dict[str, Any]:
@@ -854,6 +954,13 @@ def create_app(
         except (KeyError, CanvasError, ValueError) as exc:
             raise error_response(exc) from exc
 
+    @app.patch("/api/v1/canvases/{canvas_id}/association", dependencies=[Depends(authenticate)])
+    def associate_canvas(canvas_id: str, body: CanvasAssociationRequest) -> dict[str, Any]:
+        try:
+            return canvases.associate_canvas(canvas_id, body)
+        except (KeyError, CanvasError, ValueError) as exc:
+            raise error_response(exc) from exc
+
     @app.post("/api/v1/canvases/{canvas_id}/preview", dependencies=[Depends(authenticate)])
     def preview_canvas(canvas_id: str, body: CanvasPreviewRequest) -> dict[str, Any]:
         try:
@@ -864,10 +971,6 @@ def create_app(
     @app.post("/api/v1/contexts/preview", dependencies=[Depends(authenticate)])
     def preview_context(body: ContextPreviewRequest) -> dict[str, Any]:
         try:
-            if body.use_llm:
-                task = store.get_task(body.task_id)
-                if not task or not remote_allowed(task):
-                    raise PermissionError("REMOTE_DISABLED: remote compression is not allowed")
             return previews.preview(body)
         except (KeyError, PermissionError, ValueError, CanvasError, ContextError) as exc:
             raise error_response(exc) from exc
@@ -878,6 +981,77 @@ def create_app(
             return previews.commit(body.preview_id, body.input_hash, body.content_hash, request_id=body.request_id)
         except (KeyError, ValueError, ContextError) as exc:
             raise error_response(exc) from exc
+
+    @app.get("/api/v1/tags", dependencies=[Depends(authenticate)])
+    def list_tags(
+        project_id: str | None = None,
+        dimension: str | None = None,
+        include_global: bool = True,
+        include_pending: bool = True,
+    ) -> list[dict[str, Any]]:
+        return tags.list_tags(
+            project_id=project_id,
+            dimension=dimension,
+            include_global=include_global,
+            include_pending=include_pending,
+        )
+
+    @app.post("/api/v1/tags", dependencies=[Depends(authenticate)], status_code=201)
+    def create_tag(body: TagCreateRequest) -> dict[str, Any]:
+        try:
+            return tags.create_tag(
+                scope=body.scope,
+                scope_id=body.scope_id,
+                dimension=body.dimension,
+                display_name=body.display_name,
+                status="active",
+                created_by="manual",
+                aliases=body.aliases,
+            )
+        except (KeyError, TagError, ValueError) as exc:
+            raise error_response(exc) from exc
+
+    @app.get("/api/v1/tags/bindings", dependencies=[Depends(authenticate)])
+    def list_object_tags(
+        object_type: str = Query(...),
+        object_id: str = Query(...),
+        include_rejected: bool = False,
+    ) -> list[dict[str, Any]]:
+        return tags.list_object_tags(object_type, object_id, include_rejected=include_rejected)
+
+    @app.post("/api/v1/tags/suggest", dependencies=[Depends(authenticate)])
+    def suggest_tags(body: TagSuggestRequest) -> dict[str, Any]:
+        try:
+            return tags.suggest_tags(body)
+        except (KeyError, PermissionError, TagError, ValueError) as exc:
+            raise error_response(exc) from exc
+
+    @app.post("/api/v1/tags/review", dependencies=[Depends(authenticate)])
+    def review_tags(body: TagReviewRequest) -> dict[str, Any]:
+        try:
+            return tags.review_tag(body)
+        except (KeyError, TagError, ValueError) as exc:
+            raise error_response(exc) from exc
+
+    @app.get("/api/v1/search/objects", dependencies=[Depends(authenticate)])
+    def search_objects(
+        q: str | None = None,
+        project_id: str | None = None,
+        object_types: list[str] | None = Query(None),
+        purpose: list[str] | None = Query(None),
+        topic: list[str] | None = Query(None),
+        tool: list[str] | None = Query(None),
+        limit: int = Query(20, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return tags.search_objects(
+            query=q,
+            project_id=project_id,
+            object_types=object_types,
+            purpose_tags=purpose,
+            topic_tags=topic,
+            tool_tags=tool,
+            limit=limit,
+        )
 
     @app.get("/api/v1/settings/policies", dependencies=[Depends(authenticate)])
     def get_policies() -> dict[str, Any]:

@@ -15,13 +15,47 @@ export function Tasks() {
   const [linkChoices, setLinkChoices] = useState<Record<string, string>>({})
   const [splitTitles, setSplitTitles] = useState<Record<string, string>>({})
   const [candidates, setCandidates] = useState<Record<string, any[]>>({})
+  const [taskTags, setTaskTags] = useState<Record<string, any[]>>({})
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchResults, setSearchResults] = useState<any[] | null>(null)
   const [targetAgent, setTargetAgent] = useState('')
 
   async function refresh() {
-    const [taskRows, sessionRows, projectRows] = await Promise.all([api.tasks(), api.sessions(), api.projects()])
+    const [taskRows, sessionRows, projectRows] = await Promise.all([api.tasksWithTags(), api.sessions(), api.projects()])
     setTasks(taskRows)
     setSessions(sessionRows)
     setProjects(projectRows)
+    setTaskTags(Object.fromEntries(taskRows.map((task: any) => [task.id, task.tags ?? []])))
+  }
+
+  async function runObjectSearch() {
+    if (!searchQuery.trim()) {
+      setSearchResults(null)
+      return
+    }
+    const res = await api.searchObjects({ q: searchQuery.trim(), project_id: projectId || undefined, limit: 20 })
+    setSearchResults(res?.items ?? [])
+  }
+
+  async function suggestTagsForTask(taskId: string) {
+    const res = await api.suggestTags({ object_type: 'task', object_id: taskId, mode: 'local' })
+    setTaskTags((cur) => ({ ...cur, [taskId]: res.bindings ?? [] }))
+  }
+
+  async function addManualTaskTag(taskId: string) {
+    const name = prompt('输入标签名称（例如：排查故障 / 全文检索 / SQLite）')
+    if (!name || !name.trim()) return
+    const dim = (prompt('维度（purpose / topic / tool）', 'purpose') || 'purpose').trim()
+    await api.reviewTag({ action: 'add_manual', object_type: 'task', object_id: taskId, dimension: dim, display_name: name.trim() })
+    setTaskTags((cur) => ({ ...cur, [taskId]: cur[taskId] ?? [] }))
+    const updated = await api.objectTags('task', taskId)
+    setTaskTags((cur) => ({ ...cur, [taskId]: updated }))
+  }
+
+  async function reviewTaskTag(taskId: string, bindingId: string, action: 'confirm' | 'reject') {
+    await api.reviewTag({ action, binding_id: bindingId })
+    const updated = await api.objectTags('task', taskId)
+    setTaskTags((cur) => ({ ...cur, [taskId]: updated }))
   }
   useEffect(() => { refresh().catch(console.error) }, [])
 
@@ -99,6 +133,31 @@ export function Tasks() {
         title="任务管理"
         subtitle="把分散在不同 Agent 中的 Session 组织成任务，并生成可迁移的上下文交接包。"
       />
+      <div className="card filter-panel">
+        <input
+          placeholder="按用途标签、别名或关键词检索任务与记忆（如：排查故障 / FTS5 / 索引）"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && void runObjectSearch()}
+        />
+        <button className="secondary" onClick={() => void runObjectSearch()}>检索对象</button>
+        {searchResults && <button className="secondary" onClick={() => { setSearchQuery(''); setSearchResults(null) }}>清除</button>}
+      </div>
+      {searchResults && (
+        <div className="card" style={{ marginBottom: 14 }}>
+          <strong>检索结果（{searchResults.length} 条 · 零模型调用）</strong>
+          {searchResults.map((item) => (
+            <div className="row" key={`${item.object_type}-${item.object_id}`}>
+              <span className="badge">{item.object_type}</span>
+              <div className="row-main">
+                <strong>{item.title}</strong>
+                <span className="row-subtitle">{item.summary} · 命中：{(item.match_reasons ?? []).join(' / ')}</span>
+              </div>
+            </div>
+          ))}
+          {!searchResults.length && <p className="muted">没有匹配的任务或有效记忆。</p>}
+        </div>
+      )}
       <div className="card filter-panel task-create-panel">
         <input placeholder="任务标题" value={title} onChange={(e) => setTitle(e.target.value)} />
         <input placeholder="任务目标" value={objective} onChange={(e) => setObjective(e.target.value)} />
@@ -163,8 +222,25 @@ export function Tasks() {
                   <input placeholder="拆分后的新任务标题" value={splitTitles[task.id] ?? ''} onChange={(event) => setSplitTitles({ ...splitTitles, [task.id]: event.target.value })} />
                   <button className="secondary" onClick={() => split(task.id)}>拆分选中 Session</button>
                   <button className="secondary" onClick={() => loadCandidates(task.id)}>查找候选关联</button>
+                  <button className="secondary" onClick={() => void suggestTagsForTask(task.id)}>建议标签</button>
+                  <button className="secondary" onClick={() => void addManualTaskTag(task.id)}>手动标签</button>
                   <button onClick={() => handoff(task.id)}>生成交接包</button>
                 </div>
+                {(taskTags[task.id] ?? []).length > 0 && (
+                  <div className="toolbar" style={{ marginTop: 8, flexWrap: 'wrap' }}>
+                    {(taskTags[task.id] ?? []).map((b: any) => (
+                      <span key={b.id} className="badge" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        [{b.dimension}] {b.display_name} ({b.status})
+                        {b.status !== 'confirmed' && (
+                          <button className="secondary" style={{ padding: '1px 6px', fontSize: 11 }} onClick={() => void reviewTaskTag(task.id, b.id, 'confirm')}>确认</button>
+                        )}
+                        {b.status !== 'rejected' && (
+                          <button className="secondary" style={{ padding: '1px 6px', fontSize: 11 }} onClick={() => void reviewTaskTag(task.id, b.id, 'reject')}>拒绝</button>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {(candidates[task.id] ?? []).map((candidate) => (
                   <div className={`row candidate-row provider-row ${providerClass(candidate.session.provider, 'provider-row')}`} key={candidate.session.id}>
                     <ProviderBadge value={candidate.session.provider} />

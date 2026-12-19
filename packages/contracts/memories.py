@@ -32,6 +32,10 @@ class MemoryRevision(BaseModel):
     revision: int
     content: str
     reason: str | None = None
+    applies_when: str | None = None
+    future_effect: str | None = None
+    rationale: str | None = None
+    supersedes_candidate: str | None = None
     origin: str = "manual"
     reviewer: str | None = None
     created_at: datetime | None = None
@@ -51,6 +55,10 @@ class Memory(BaseModel):
     updated_at: datetime | None = None
     content: str = ""
     reason: str | None = None
+    applies_when: str | None = None
+    future_effect: str | None = None
+    rationale: str | None = None
+    supersedes_candidate: str | None = None
     evidence: list[MemoryEvidence] = Field(default_factory=list)
     conflicts: list[dict[str, Any]] = Field(default_factory=list)
     supersedes: list[str] = Field(default_factory=list)
@@ -64,7 +72,13 @@ class MemorySelection(BaseModel):
 
 
 class MemoryRunRequest(BaseModel):
-    task_id: str
+    task_id: str | None = None
+    canvas_id: str | None = None
+    canvas_revision: int | None = None
+    output_node_id: str | None = None
+    target_scope: MemoryScope | None = None
+    persist: bool = True
+    max_llm_calls: int | None = None
     selections: list[MemorySelection] = Field(default_factory=list)
     mode: Literal["local", "remote"] = "local"
     request_id: str | None = None

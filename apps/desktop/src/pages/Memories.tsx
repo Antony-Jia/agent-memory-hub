@@ -24,6 +24,10 @@ export function Memories() {
   const [items, setItems] = useState<any[]>([])
   const [selected, setSelected] = useState<any>()
   const [draft, setDraft] = useState('')
+  const [appliesWhen, setAppliesWhen] = useState('')
+  const [futureEffect, setFutureEffect] = useState('')
+  const [rationale, setRationale] = useState('')
+  const [memoryTags, setMemoryTags] = useState<any[]>([])
   const [scope, setScope] = useState('task')
   const [expiresAt, setExpiresAt] = useState('')
   const [runStatus, setRunStatus] = useState('')
@@ -93,8 +97,40 @@ export function Memories() {
   function selectMemory(item: any) {
     setSelected(item)
     setDraft(item.content ?? '')
+    setAppliesWhen(item.applies_when ?? '')
+    setFutureEffect(item.future_effect ?? '')
+    setRationale(item.rationale ?? '')
     setScope(item.scope ?? 'task')
     setExpiresAt(item.expires_at ? String(item.expires_at).slice(0, 10) : '')
+    api.objectTags('memory', item.id).then(setMemoryTags).catch(() => setMemoryTags([]))
+  }
+
+  async function suggestTagsForMemory() {
+    if (!selected) return
+    const res = await api.suggestTags({ object_type: 'memory', object_id: selected.id, object_version: String(selected.current_revision), mode: 'local' })
+    setMemoryTags(res.bindings ?? [])
+  }
+
+  async function reviewMemoryTag(bindingId: string, action: 'confirm' | 'reject') {
+    if (!selected) return
+    await api.reviewTag({ action, binding_id: bindingId })
+    setMemoryTags(await api.objectTags('memory', selected.id))
+  }
+
+  async function addManualTag() {
+    if (!selected) return
+    const name = prompt('输入标签名称（例如：选择检索方案）')
+    if (!name || !name.trim()) return
+    const dim = (prompt('维度（purpose / topic / tool）', 'purpose') || 'purpose').trim()
+    await api.reviewTag({
+      action: 'add_manual',
+      object_type: 'memory',
+      object_id: selected.id,
+      object_version: String(selected.current_revision),
+      dimension: dim,
+      display_name: name.trim(),
+    })
+    setMemoryTags(await api.objectTags('memory', selected.id))
   }
 
   async function review(action: string, relatedIds: string[] = []) {
@@ -114,6 +150,9 @@ export function Memories() {
     if (!selected || !draft.trim()) return
     await api.patchMemory(selected.id, {
       content: draft,
+      applies_when: appliesWhen || null,
+      future_effect: futureEffect || null,
+      rationale: rationale || null,
       scope,
       expires_at: expiresAt || null,
     })
@@ -439,6 +478,12 @@ export function Memories() {
               <label className="form-label">内容</label>
               <textarea rows={4} value={draft} onChange={(event) => setDraft(event.target.value)} />
               <div className="inline-form">
+                <input placeholder="适用条件（如：本项目 / 以后都）" value={appliesWhen} onChange={(event) => setAppliesWhen(event.target.value)} />
+                <input placeholder="下次交互如何改变" value={futureEffect} onChange={(event) => setFutureEffect(event.target.value)} />
+              </div>
+              <input placeholder="必要原因（至多一句，可选）" value={rationale} onChange={(event) => setRationale(event.target.value)} />
+              {selected.supersedes_candidate && <div className="muted">可能替代旧结论：{selected.supersedes_candidate}</div>}
+              <div className="inline-form">
                 <select value={scope} onChange={(event) => setScope(event.target.value)}>
                   <option value="task">task</option>
                   <option value="project">project</option>
@@ -447,6 +492,24 @@ export function Memories() {
                 <input type="date" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} />
                 <button className="secondary" onClick={saveRevision}>保存修订</button>
               </div>
+              <section>
+                <div className="toolbar">
+                  <h3>用途与主题标签</h3>
+                  <button className="secondary" onClick={() => void suggestTagsForMemory()}>建议标签</button>
+                  <button className="secondary" onClick={() => void addManualTag()}>手动添加</button>
+                </div>
+                {memoryTags.map((b: any) => (
+                  <div className="row" key={b.id}>
+                    <div className="row-main">
+                      <strong>[{b.dimension}] {b.display_name}</strong>
+                      <span className="row-subtitle">{b.status} · {b.source}{b.reason ? ` · ${b.reason}` : ''}</span>
+                    </div>
+                    {b.status !== 'confirmed' && <button className="secondary" onClick={() => void reviewMemoryTag(b.id, 'confirm')}>确认</button>}
+                    {b.status !== 'rejected' && <button className="secondary" onClick={() => void reviewMemoryTag(b.id, 'reject')}>拒绝</button>}
+                  </div>
+                ))}
+                {!memoryTags.length && <p className="muted">暂无标签。</p>}
+              </section>
               {conflicts.length > 0 && (
                 <section className="conflict-panel">
                   <h3>待处理冲突</h3>

@@ -1,6 +1,7 @@
 export interface CanvasHandoffItem {
   kind: 'session' | 'excerpt' | 'memory' | 'artifact'
   task_id?: string
+  project_id?: string
   session_id?: string
   event_ids?: string[]
   ranges?: Record<string, { start: number; end: number; hash?: string }>
@@ -8,6 +9,8 @@ export interface CanvasHandoffItem {
   revision?: number
   artifact_id?: string
   label?: string
+  target_mode?: 'current' | 'new' | 'existing'
+  target_canvas_id?: string
 }
 
 const KEY = 'amh:canvas-pending'
@@ -35,6 +38,10 @@ export function peekCanvasItems(): CanvasHandoffItem[] {
     pending = []
   }
   return Array.isArray(pending) ? pending : []
+}
+
+export function clearCanvasItems() {
+  localStorage.removeItem(KEY)
 }
 
 export function consumeCanvasItems(): CanvasHandoffItem[] {

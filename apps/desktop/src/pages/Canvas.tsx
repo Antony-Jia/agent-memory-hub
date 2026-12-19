@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
 import ReactFlow, {
   Background,
+  BackgroundVariant,
   Controls,
+  MarkerType,
+  MiniMap,
+  Panel,
   ReactFlowProvider,
   addEdge,
   applyEdgeChanges,
@@ -16,17 +20,62 @@ import ReactFlow, {
 import 'reactflow/dist/style.css'
 import { api } from '../api/client'
 import type { CanvasNavigationGuard, CanvasSaveStatus } from '../App'
-import { EmptyState, PageHeader } from '../components/Layout'
-import { consumeCanvasItems, peekCanvasItems } from '../utils/canvasHandoff'
+import { CANVAS_NODE_TYPES, type CanvasNodeData } from '../components/CanvasNodes'
+import { EmptyState } from '../components/Layout'
+import { ProviderBadge } from '../components/ProviderBadge'
 import { navigateTo } from '../navigation'
+import { formatDateTime } from '../utils'
+import { clearCanvasItems, peekCanvasItems } from '../utils/canvasHandoff'
 
-function businessNodes(nodes: Node[]) {
+type EdgeKind = 'include' | 'reference' | 'exclude'
+type LeftTab = 'sessions' | 'memories' | 'tools'
+type RightTab = 'preview' | 'properties'
+
+const EDGE_LABELS: Record<EdgeKind, string> = {
+  include: '纳入',
+  reference: '仅出处',
+  exclude: '排除',
+}
+
+function styledEdge(edge: {
+  id: string
+  source: string
+  target: string
+  edgeType: EdgeKind
+  pinned: boolean
+}): Edge {
+  const color =
+    edge.edgeType === 'exclude'
+      ? '#f43f5e'
+      : edge.edgeType === 'reference'
+        ? '#64748b'
+        : edge.pinned
+          ? '#f59e0b'
+          : '#3b82f6'
+  return {
+    id: edge.id,
+    source: edge.source,
+    target: edge.target,
+    type: 'smoothstep',
+    animated: edge.edgeType === 'exclude',
+    label: `${EDGE_LABELS[edge.edgeType] ?? edge.edgeType}${edge.pinned ? ' · 固定' : ''}`,
+    data: { edgeType: edge.edgeType, pinned: edge.pinned },
+    style: {
+      stroke: color,
+      strokeWidth: edge.pinned ? 2.5 : 1.8,
+      strokeDasharray: edge.edgeType === 'exclude' ? '6 4' : edge.edgeType === 'reference' ? '3 3' : undefined,
+    },
+    markerEnd: { type: MarkerType.ArrowClosed, color, width: 16, height: 16 },
+  }
+}
+
+function businessNodes(nodes: Node<CanvasNodeData>[]) {
   return nodes.map((node) => ({
     id: node.id,
     type: node.data.nodeType,
     label: node.data.label,
     data: node.data.payload ?? {},
-    position: { x: node.position.x, y: node.position.y },
+    position: { x: Math.round(node.position.x), y: Math.round(node.position.y) },
   }))
 }
 
@@ -35,36 +84,65 @@ function businessEdges(edges: Edge[]) {
     id: edge.id,
     source: edge.source,
     target: edge.target,
-    type: edge.data?.edgeType ?? 'include',
+    type: (edge.data?.edgeType ?? 'include') as EdgeKind,
     pinned: Boolean(edge.data?.pinned),
   }))
 }
 
-function graphSignature(nodes: Node[], edges: Edge[]) {
+function graphSignature(nodes: Node<CanvasNodeData>[], edges: Edge[]) {
   return JSON.stringify({ nodes: businessNodes(nodes), edges: businessEdges(edges) })
 }
 
-function toFlow(graph: any): { nodes: Node[]; edges: Edge[] } {
-  const nodes = (graph?.nodes ?? []).map((node: any, index: number) => ({
+function hasDanglingNodes(nodes: Node<CanvasNodeData>[], edges: Edge[]): string[] {
+  const outputs = nodes.filter((n) => n.data.nodeType === 'context').map((n) => n.id)
+  const incoming = new Map<string, string[]>()
+  for (const e of edges) {
+    const list = incoming.get(e.target) ?? []
+    list.push(e.source)
+    incoming.set(e.target, list)
+  }
+  const reachable = new Set<string>(outputs)
+  const stack = [...outputs]
+  while (stack.length) {
+    const cur = stack.pop()!
+    for (const src of incoming.get(cur) ?? []) {
+      if (!reachable.has(src)) {
+        reachable.add(src)
+        stack.push(src)
+      }
+    }
+  }
+  return nodes.filter((n) => n.data.nodeType !== 'context' && !reachable.has(n.id)).map((n) => n.id)
+}
+
+function toFlow(graph: any): { nodes: Node<CanvasNodeData>[]; edges: Edge[] } {
+  const nodes: Node<CanvasNodeData>[] = (graph?.nodes ?? []).map((node: any, index: number) => ({
     id: node.id,
-    position: { x: node.position?.x ?? (index % 4) * 220, y: node.position?.y ?? Math.floor(index / 4) * 130 },
-    data: { label: node.label || `${node.type}:${node.id}`, nodeType: node.type, payload: node.data ?? {} },
-    type: node.type === 'context' ? 'output' : 'default',
+    type: 'amhNode',
+    position: {
+      x: Number.isFinite(node.position?.x) ? node.position.x : (node.type === 'context' ? 460 : 40),
+      y: Number.isFinite(node.position?.y) ? node.position.y : index * 110,
+    },
+    data: {
+      label: node.label || `${node.type}:${node.id}`,
+      nodeType: node.type,
+      payload: node.data ?? {},
+    },
   }))
-  const edges = (graph?.edges ?? []).map((edge: any, index: number) => ({
-    id: edge.id || `e-${edge.source}-${edge.target}-${index}`,
-    source: edge.source,
-    target: edge.target,
-    label: `${edge.type}${edge.pinned ? ' · pinned' : ''}`,
-    data: { edgeType: edge.type, pinned: edge.pinned },
-    animated: edge.type === 'exclude',
-  }))
+  const edges: Edge[] = (graph?.edges ?? []).map((edge: any, index: number) =>
+    styledEdge({
+      id: edge.id || `e-${edge.source}-${edge.target}-${index}`,
+      source: edge.source,
+      target: edge.target,
+      edgeType: (edge.type ?? 'include') as EdgeKind,
+      pinned: Boolean(edge.pinned),
+    }),
+  )
   return { nodes, edges }
 }
 
 function isRevisionConflict(error: unknown): boolean {
-  const text = String((error as Error)?.message ?? error)
-  return text.includes('REVISION_CONFLICT')
+  return String((error as Error)?.message ?? error).includes('REVISION_CONFLICT')
 }
 
 function parseApiError(error: unknown): { code: string; message: string; details: Record<string, unknown> } {
@@ -97,16 +175,25 @@ interface CanvasProps {
 }
 
 function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
-  const { screenToFlowPosition } = useReactFlow()
+  const { screenToFlowPosition, fitView } = useReactFlow()
+  const [projects, setProjects] = useState<any[]>([])
   const [tasks, setTasks] = useState<any[]>([])
-  const [taskId, setTaskId] = useState('')
+  const [projectFilter, setProjectFilter] = useState('')
+  const [onlyUnassociated, setOnlyUnassociated] = useState(false)
+  const [canvasQuery, setCanvasQuery] = useState('')
+  const [onlyAssociatedTaskSources, setOnlyAssociatedTaskSources] = useState(false)
+  const [showAllSessions, setShowAllSessions] = useState(false)
+  const [leftTab, setLeftTab] = useState<LeftTab>('sessions')
+  const [rightTab, setRightTab] = useState<RightTab>('preview')
+
   const [canvases, setCanvases] = useState<any[]>([])
   const [canvas, setCanvas] = useState<any>()
-  const [nodes, setNodes] = useState<Node[]>([])
+  const [nodes, setNodes] = useState<Node<CanvasNodeData>[]>([])
   const [edges, setEdges] = useState<Edge[]>([])
-  const [selectedEdge, setSelectedEdge] = useState<Edge | null>(null)
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
   const [inspectedId, setInspectedId] = useState<string | null>(null)
-  const selectedNode = nodes.find(node => node.id === inspectedId)
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([])
+
   const [outputNodeId, setOutputNodeId] = useState('')
   const [budget, setBudget] = useState(8000)
   const [useLlm, setUseLlm] = useState(false)
@@ -118,40 +205,78 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
   const [previewSignature, setPreviewSignature] = useState('')
   const [previewGraphSignature, setPreviewGraphSignature] = useState('')
   const [previewError, setPreviewError] = useState('')
+
+  const [sessions, setSessions] = useState<any[]>([])
   const [memories, setMemories] = useState<any[]>([])
+  const [memoryPreview, setMemoryPreview] = useState<any[] | null>(null)
   const [notice, setNotice] = useState('')
-  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([])
   const [sourceQuery, setSourceQuery] = useState('')
   const [saveState, setSaveState] = useState<CanvasSaveStatus>('idle')
+  const [dirtyVersion, setDirtyVersion] = useState(0)
+  const [pendingToClearOnSave, setPendingToClearOnSave] = useState(false)
+
   const historyRef = useRef<{ past: string[]; future: string[] }>({ past: [], future: [] })
   const lastSavedRef = useRef('')
-  const graphRef = useRef<{ nodes: Node[]; edges: Edge[] }>({ nodes: [], edges: [] })
+  const graphRef = useRef<{ nodes: Node<CanvasNodeData>[]; edges: Edge[] }>({ nodes: [], edges: [] })
   const canvasRef = useRef<any>(undefined)
   const saveTimerRef = useRef<number | undefined>(undefined)
   const savingRef = useRef(false)
+  const isDraggingRef = useRef(false)
   const saveStateRef = useRef<CanvasSaveStatus>('idle')
   const saveFnRef = useRef<(() => Promise<any>) | undefined>(undefined)
   const savePromiseRef = useRef<Promise<any> | null>(null)
-  const tasksLoadedRef = useRef(false)
   const ingestingRef = useRef(false)
-  const loadPromiseRef = useRef<Promise<void> | null>(null)
 
-  useEffect(() => {
-    api.tasks().then((rows) => {
-      setTasks(rows)
-      tasksLoadedRef.current = true
-    }).catch(console.error)
-  }, [])
-  const task = useMemo(() => tasks.find((item) => item.id === taskId), [tasks, taskId])
+  const selectedNode = useMemo(() => nodes.find((n) => n.id === inspectedId) ?? null, [nodes, inspectedId])
+  const selectedEdge = useMemo(() => edges.find((e) => e.id === selectedEdgeId) ?? null, [edges, selectedEdgeId])
+  const activeTaskId = canvas?.task_id ?? ''
+  const activeProjectId = canvas?.project_id ?? ''
+  const task = useMemo(() => tasks.find((item) => item.id === activeTaskId), [tasks, activeTaskId])
+  const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p.name])), [projects])
 
   graphRef.current = { nodes, edges }
   canvasRef.current = canvas
   saveStateRef.current = saveState
   saveFnRef.current = save
 
-  const currentSignature = useMemo(() => graphSignature(nodes, edges), [nodes, edges])
+  useEffect(() => {
+    api.projects().then(setProjects).catch(console.error)
+    api.tasks().then(setTasks).catch(console.error)
+  }, [])
+
+  const loadCanvases = useCallback(async () => {
+    const page = await api.canvasesPage({
+      project_id: projectFilter || undefined,
+      unassociated: onlyUnassociated || undefined,
+      q: canvasQuery.trim() || undefined,
+      limit: 50,
+    })
+    const rows = page?.items ?? []
+    setCanvases(rows)
+    return rows
+  }, [projectFilter, onlyUnassociated, canvasQuery])
+
+  useEffect(() => {
+    loadCanvases().catch(console.error)
+  }, [loadCanvases])
+
+  useEffect(() => {
+    const filterProject = showAllSessions ? '' : (activeProjectId || projectFilter || '')
+    const sessionParams: Record<string, string> = { limit: '500' }
+    if (filterProject) sessionParams.project_id = filterProject
+    api.sessions(sessionParams).then(setSessions).catch(() => setSessions([]))
+    api.memories({
+      project_id: filterProject || undefined,
+      task_id: activeTaskId || undefined,
+      state: 'confirmed',
+      limit: 100,
+    })
+      .then((result) => setMemories(result.items ?? []))
+      .catch(() => setMemories([]))
+  }, [activeProjectId, activeTaskId, projectFilter, showAllSessions])
+
   const previewRequest = useMemo(() => ({
-    task_id: taskId,
+    task_id: activeTaskId || null,
     canvas_id: canvas?.id,
     canvas_revision: canvas?.current_revision,
     output_node_id: outputNodeId || null,
@@ -161,41 +286,23 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
     budget_tokens: budget,
     strict,
     use_llm: useLlm,
-  }), [taskId, canvas?.id, canvas?.current_revision, outputNodeId, targetAgent, model, purpose, budget, strict, useLlm])
-  const hasUnsavedChanges = Boolean(canvas && lastSavedRef.current && currentSignature !== lastSavedRef.current)
+  }), [activeTaskId, canvas?.id, canvas?.current_revision, outputNodeId, targetAgent, model, purpose, budget, strict, useLlm])
+
+  const danglingIds = useMemo(() => hasDanglingNodes(nodes, edges), [nodes, edges])
+
   const previewStale = Boolean(
     preview && (
       previewSignature !== JSON.stringify(previewRequest) ||
-      previewGraphSignature !== currentSignature ||
-      hasUnsavedChanges ||
+      previewGraphSignature !== lastSavedRef.current ||
       ['dirty', 'saving', 'error', 'conflict'].includes(saveState)
-    )
+    ),
   )
 
-  async function loadCanvases(nextTaskId = taskId) {
-    if (!nextTaskId) return
-    const rows = await api.canvases(nextTaskId)
-    setCanvases(rows)
-    if (!canvasRef.current && rows[0]) await openCanvas(rows[0].id)
-  }
+  const markDirty = useCallback(() => {
+    setDirtyVersion((v) => v + 1)
+  }, [])
 
-  useEffect(() => {
-    setCanvas(undefined)
-    setPreview(undefined)
-    setPreviewSignature('')
-    setPreviewGraphSignature('')
-    setPreviewError('')
-    setInspectedId(null)
-    lastSavedRef.current = ''
-    setSaveState('idle')
-    canvasRef.current = undefined
-    if (!taskId) return
-    loadPromiseRef.current = loadCanvases(taskId).catch(console.error).finally(() => { loadPromiseRef.current = null })
-    api.memories({ task_id: taskId, state: 'confirmed' }).then((result) => setMemories(result.items ?? [])).catch(console.error)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [taskId])
-
-  async function openCanvas(id: string) {
+  const openCanvas = useCallback(async (id: string) => {
     const row = await api.canvas(id)
     const flow = toFlow(row.graph)
     setCanvas(row)
@@ -209,61 +316,64 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
     setPreviewSignature('')
     setPreviewGraphSignature('')
     setPreviewError('')
+    setMemoryPreview(null)
     setInspectedId(null)
+    setSelectedEdgeId(null)
     historyRef.current = { past: [], future: [] }
     lastSavedRef.current = graphSignature(flow.nodes, flow.edges)
     setSaveState('saved')
+    requestAnimationFrame(() => fitView({ padding: 0.22, duration: 200 }))
     return { canvas: row, nodes: flow.nodes, edges: flow.edges }
-  }
+  }, [fitView])
 
-  async function createCanvas(title?: string) {
-    if (!taskId) return
-    const name = title ?? (prompt('画布标题', '交接画布') || '交接画布')
+  // Auto-open the most recent canvas on first load if none is open
+  useEffect(() => {
+    if (!canvasRef.current && canvases.length > 0 && peekCanvasItems().length === 0) {
+      void openCanvas(canvases[0].id)
+    }
+  }, [canvases, openCanvas])
+
+  const createCanvas = useCallback(async (title?: string, opts?: { task_id?: string | null; project_id?: string | null }) => {
+    const name = title ?? '未命名画布'
     const outputId = `out-${Date.now()}`
     const graph = {
-      nodes: [{ id: outputId, type: 'context', label: '开发续接', data: {}, position: { x: 420, y: 80 } }],
+      nodes: [{ id: outputId, type: 'context', label: '上下文输出', data: {}, position: { x: 460, y: 120 } }],
       edges: [],
       viewport: {},
     }
-    const created = await api.createCanvas({ task_id: taskId, title: name, graph })
-    await loadCanvases(taskId)
+    const created = await api.createCanvas({
+      task_id: opts?.task_id ?? null,
+      project_id: opts?.project_id ?? (projectFilter || null),
+      title: name,
+      graph,
+    })
+    await loadCanvases()
     await openCanvas(created.id)
+    setNotice('已新建空白画布')
     return created
-  }
+  }, [projectFilter, loadCanvases, openCanvas])
 
-  async function guardDirtySwitch(action: () => void) {
-    const dirty = hasUnsavedChanges || ['dirty', 'saving', 'error', 'conflict'].includes(saveState)
-    if (dirty) {
-      if (saveState === 'conflict' || saveState === 'error') {
-        if (!confirm('画布有未保存的修改且未能自动保存，确定放弃并继续吗？')) return
-      } else {
-        try {
-          await save()
-        } catch {
-          if (!confirm('画布有未保存的修改且未能自动保存，确定放弃并继续吗？')) return
-        }
-      }
-    }
-    action()
-  }
-
-  const snapshotGraph = useCallback(() => JSON.stringify({ nodes, edges }), [nodes, edges])
+  const snapshotGraph = useCallback(() => JSON.stringify({ nodes: graphRef.current.nodes, edges: graphRef.current.edges }), [])
   const recordHistory = useCallback(() => {
     historyRef.current.past.push(snapshotGraph())
     if (historyRef.current.past.length > 100) historyRef.current.past.shift()
     historyRef.current.future = []
   }, [snapshotGraph])
+
   const restoreSnapshot = useCallback((snapshot: string) => {
     const parsed = JSON.parse(snapshot)
     setNodes(parsed.nodes ?? [])
     setEdges(parsed.edges ?? [])
-  }, [])
+    markDirty()
+  }, [markDirty])
+
   const undo = useCallback(() => {
     const previous = historyRef.current.past.pop()
     if (!previous) return
     historyRef.current.future.push(snapshotGraph())
     restoreSnapshot(previous)
   }, [restoreSnapshot, snapshotGraph])
+
   const redo = useCallback(() => {
     const next = historyRef.current.future.pop()
     if (!next) return
@@ -285,113 +395,83 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [undo, redo])
 
+  // ---- ReactFlow callbacks (drag-safe!) -----------------------------------
   const onNodesChange = useCallback((changes: NodeChange[]) => {
     setNodes((current) => applyNodeChanges(changes, current))
-  }, [])
+    if (!isDraggingRef.current && changes.some((c) => c.type === 'remove' || c.type === 'add')) {
+      markDirty()
+    }
+  }, [markDirty])
+
   const onEdgesChange = useCallback((changes: EdgeChange[]) => {
     setEdges((current) => applyEdgeChanges(changes, current))
-  }, [])
-  const onConnect = useCallback((connection: Connection) => {
-    recordHistory()
-    setEdges((current) => addEdge({ ...connection, id: `e-${connection.source}-${connection.target}-${Date.now()}`, label: 'include', data: { edgeType: 'include', pinned: false } }, current))
-  }, [recordHistory])
+    if (changes.some((c) => c.type === 'remove' || c.type === 'add')) {
+      markDirty()
+    }
+  }, [markDirty])
 
-  // ---- autosave -----------------------------------------------------------
-  const doSave = useCallback(async () => {
+  const onConnect = useCallback((connection: Connection) => {
+    if (!connection.source || !connection.target || connection.source === connection.target) return
+    recordHistory()
+    const edge = styledEdge({
+      id: `e-${connection.source}-${connection.target}-${Date.now()}`,
+      source: connection.source,
+      target: connection.target,
+      edgeType: 'include',
+      pinned: false,
+    })
+    setEdges((current) => addEdge(edge, current))
+    markDirty()
+  }, [recordHistory, markDirty])
+
+  // ---- Serialize graph saves and renames ---------------
+  const doSave = useCallback(async (title?: string) => {
     const current = canvasRef.current
     if (!current) return
     const { nodes: liveNodes, edges: liveEdges } = graphRef.current
     const saved = await api.saveCanvas(current.id, {
       base_revision: current.current_revision,
-      title: current.title,
+      title: title ?? current.title,
       nodes: businessNodes(liveNodes),
       edges: businessEdges(liveEdges),
       viewport: {},
     })
+    if (canvasRef.current?.id !== current.id) return
     canvasRef.current = saved
     lastSavedRef.current = graphSignature(liveNodes, liveEdges)
     setCanvas(saved)
-    setSaveState('saved')
-    setNotice(`已自动保存 revision ${saved.current_revision}`)
-    return saved
-  }, [])
-
-  const autosave = useCallback(async () => {
-    if (!canvasRef.current) return
-    try {
-      await save()
-    } catch {
-      // saveState/notice already updated by save()
+    const changed = graphSignature(graphRef.current.nodes, graphRef.current.edges) !== lastSavedRef.current
+    setSaveState(changed ? 'dirty' : 'saved')
+    if (changed) markDirty()
+    if (pendingToClearOnSave) {
+      clearCanvasItems()
+      setPendingToClearOnSave(false)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    setNotice('')
+    return saved
+  }, [pendingToClearOnSave, markDirty])
 
-  useEffect(() => {
-    if (!canvas) return
-    if (currentSignature === lastSavedRef.current) return
-    setSaveState((state) => (state === 'conflict' || state === 'error' ? state : 'dirty'))
-    window.clearTimeout(saveTimerRef.current)
-    saveTimerRef.current = window.setTimeout(() => { void autosave() }, 1500)
-    return () => window.clearTimeout(saveTimerRef.current)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentSignature, canvas?.id])
-
-  useEffect(() => {
-    if (!['dirty', 'saving', 'error', 'conflict'].includes(saveState)) return
-    const handler = (event: BeforeUnloadEvent) => event.preventDefault()
-    window.addEventListener('beforeunload', handler)
-    return () => window.removeEventListener('beforeunload', handler)
-  }, [saveState])
-
-  useEffect(() => {
-    onSaveStateChange?.(saveState)
-  }, [saveState, onSaveStateChange])
-  useEffect(() => () => onSaveStateChange?.('idle'), [onSaveStateChange])
-
-  useEffect(() => {
-    onRegisterGuard?.({
-      isDirty: () =>
-        Boolean(
-          canvasRef.current &&
-          lastSavedRef.current &&
-          graphSignature(graphRef.current.nodes, graphRef.current.edges) !== lastSavedRef.current
-        ) || savingRef.current || ['dirty', 'saving', 'error', 'conflict'].includes(saveStateRef.current),
-      getStatus: () =>
-        canvasRef.current &&
-        lastSavedRef.current &&
-        graphSignature(graphRef.current.nodes, graphRef.current.edges) !== lastSavedRef.current &&
-        saveStateRef.current === 'saved'
-          ? 'dirty'
-          : saveStateRef.current,
-      saveNow: async () => {
-        window.clearTimeout(saveTimerRef.current)
-        try {
-          await saveFnRef.current?.()
-          return !canvasRef.current || graphSignature(graphRef.current.nodes, graphRef.current.edges) === lastSavedRef.current
-        } catch {
-          return false
-        }
-      },
-    })
-    return () => onRegisterGuard?.(null)
-  }, [onRegisterGuard])
-
-  async function save() {
-    if (!canvasRef.current) return
+  async function save(title?: string) {
+    const id = canvasRef.current?.id
+    if (!id) return
     window.clearTimeout(saveTimerRef.current)
     while (savePromiseRef.current) {
       try {
         await savePromiseRef.current
       } catch {
-        // the earlier save already recorded its error state
+        // previous save recorded its error
       }
     }
-    if (lastSavedRef.current && graphSignature(graphRef.current.nodes, graphRef.current.edges) === lastSavedRef.current) {
+    const { nodes: liveNodes, edges: liveEdges } = graphRef.current
+    if (canvasRef.current?.id !== id) throw new Error('画布已切换')
+    const sig = graphSignature(liveNodes, liveEdges)
+    if ((title === undefined || title === canvasRef.current.title) && sig === lastSavedRef.current) {
+      setSaveState('saved')
       return canvasRef.current
     }
     savingRef.current = true
     setSaveState('saving')
-    const promise = doSave()
+    const promise = doSave(title)
     savePromiseRef.current = promise
     try {
       return await promise
@@ -410,16 +490,342 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
     }
   }
 
+  useEffect(() => {
+    if (!canvasRef.current || dirtyVersion === 0 || isDraggingRef.current) return
+    const { nodes: liveNodes, edges: liveEdges } = graphRef.current
+    if (graphSignature(liveNodes, liveEdges) === lastSavedRef.current) return
+    setSaveState((state) => (state === 'conflict' ? state : 'dirty'))
+    window.clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = window.setTimeout(() => {
+      if (!isDraggingRef.current) void save().catch(() => {})
+    }, 900)
+    return () => window.clearTimeout(saveTimerRef.current)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dirtyVersion])
+
+  useEffect(() => {
+    onSaveStateChange?.(saveState)
+  }, [saveState, onSaveStateChange])
+  useEffect(() => () => onSaveStateChange?.('idle'), [onSaveStateChange])
+
+  useEffect(() => {
+    onRegisterGuard?.({
+      isDirty: () =>
+        Boolean(
+          canvasRef.current &&
+          lastSavedRef.current &&
+          graphSignature(graphRef.current.nodes, graphRef.current.edges) !== lastSavedRef.current,
+        ) || savingRef.current || ['dirty', 'saving', 'error', 'conflict'].includes(saveStateRef.current),
+      getStatus: () => saveStateRef.current,
+      saveNow: async () => {
+        window.clearTimeout(saveTimerRef.current)
+        try {
+          await saveFnRef.current?.()
+          return !canvasRef.current || graphSignature(graphRef.current.nodes, graphRef.current.edges) === lastSavedRef.current
+        } catch {
+          return false
+        }
+      },
+    })
+    return () => onRegisterGuard?.(null)
+  }, [onRegisterGuard])
+
+  async function guardDirtySwitch(action: () => void) {
+    if (['dirty', 'saving', 'error', 'conflict'].includes(saveState)) {
+      if (saveState === 'conflict' || saveState === 'error') {
+        if (!confirm('当前画布有未保存的修改，确定放弃并切换吗？')) return
+      } else {
+        try {
+          await save()
+        } catch {
+          if (!confirm('当前画布未能自动保存，确定放弃并切换吗？')) return
+        }
+      }
+    }
+    action()
+  }
+
+  // ---- Auto-connect helper so adding/dropping NEVER causes 422 ------------
+  const addNode = useCallback((
+    type: CanvasNodeData['nodeType'],
+    refId?: string,
+    position?: { x: number; y: number },
+  ) => {
+    recordHistory()
+    const id = `${type}-${Date.now()}-${Math.floor(Math.random() * 1000)}`
+    let payload: Record<string, unknown> = {}
+    let label: string = type
+    let badge: string | undefined
+
+    if (type === 'session') {
+      payload = { session_id: refId, mode: 'snapshot' }
+      const matched = sessions.find((item) => item.id === refId) ?? task?.sessions?.find((item: any) => item.id === refId)
+      label = matched?.title || refId || '会话'
+      badge = matched?.provider
+    } else if (type === 'memory') {
+      const memory = memories.find((item) => item.id === refId)
+      payload = { memory_id: refId, revision: memory?.current_revision ?? 1 }
+      label = memory?.subject || '记忆'
+      badge = memory?.kind
+    } else if (type === 'note') {
+      const text = prompt('输入备注内容（不会自动写入长期记忆）') || ''
+      if (!text.trim()) return
+      payload = { text: text.trim() }
+      label = text.trim().slice(0, 28)
+    } else if (type === 'excerpt') {
+      const input = prompt('输入事件 ID（多个用逗号分隔）') || ''
+      const ids = input.split(',').map((item) => item.trim()).filter(Boolean)
+      if (!ids.length) return
+      payload = { event_ids: ids }
+      label = `事件选段 (${ids.length})`
+    } else if (type === 'context') {
+      label = prompt('输出节点名称', '交接输出') || '上下文输出'
+    }
+
+    const existingNodes = graphRef.current.nodes
+    const sourceCount = existingNodes.filter((n) => n.data.nodeType !== 'context').length
+    const outputCount = existingNodes.filter((n) => n.data.nodeType === 'context').length
+    const pos = position ?? (
+      type === 'context'
+        ? { x: 480, y: 80 + outputCount * 150 }
+        : { x: 40 + (sourceCount % 2) * 20, y: 40 + sourceCount * 110 }
+    )
+
+    const newNode: Node<CanvasNodeData> = {
+      id,
+      type: 'amhNode',
+      position: pos,
+      data: { label, nodeType: type, payload, badge },
+    }
+
+    const targetOutput =
+      existingNodes.find((n) => n.id === outputNodeId && n.data.nodeType === 'context') ??
+      existingNodes.find((n) => n.data.nodeType === 'context')
+
+    const nextNodes = [...existingNodes, newNode]
+    let nextEdges = [...graphRef.current.edges]
+
+    if (type !== 'context') {
+      let targetId = targetOutput?.id
+      if (!targetId) {
+        targetId = `out-${Date.now()}`
+        nextNodes.push({
+          id: targetId,
+          type: 'amhNode',
+          position: { x: 480, y: 120 },
+          data: { label: '上下文输出', nodeType: 'context', payload: {} },
+        })
+        setOutputNodeId(targetId)
+      }
+      nextEdges = [
+        ...nextEdges,
+        styledEdge({
+          id: `e-${id}-${targetId}-${Date.now()}`,
+          source: id,
+          target: targetId,
+          edgeType: 'include',
+          pinned: false,
+        }),
+      ]
+    } else if (!outputNodeId) {
+      setOutputNodeId(id)
+    }
+
+    setNodes(nextNodes)
+    setEdges(nextEdges)
+    markDirty()
+  }, [recordHistory, sessions, task, memories, outputNodeId, markDirty])
+
+  const onDrop = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    const kind = event.dataTransfer.getData('application/amh-source') as CanvasNodeData['nodeType']
+    const refId = event.dataTransfer.getData('text/plain')
+    if (!kind) return
+    const rawPos = screenToFlowPosition({ x: event.clientX, y: event.clientY })
+    const centered = { x: Math.round(rawPos.x - 110), y: Math.round(rawPos.y - 36) }
+    addNode(kind, refId || undefined, centered)
+  }, [screenToFlowPosition, addNode])
+
+  const autoLayout = useCallback(() => {
+    recordHistory()
+    const current = graphRef.current.nodes
+    const sources = current.filter((n) => n.data.nodeType !== 'context')
+    const outputs = current.filter((n) => n.data.nodeType === 'context')
+    const colHeight = 118
+    const arranged: Node<CanvasNodeData>[] = [
+      ...sources.map((n, i) => ({
+        ...n,
+        position: { x: 40 + Math.floor(i / 6) * 280, y: 40 + (i % 6) * colHeight },
+      })),
+      ...outputs.map((n, i) => ({
+        ...n,
+        position: { x: 420 + Math.max(0, Math.ceil(sources.length / 6) - 1) * 280, y: 80 + i * 160 },
+      })),
+    ]
+    setNodes(arranged)
+    markDirty()
+    requestAnimationFrame(() => fitView({ padding: 0.2, duration: 250 }))
+  }, [recordHistory, markDirty, fitView])
+
+  const mergeSelection = useCallback(() => {
+    const sources = graphRef.current.nodes.filter((n) => selectedNodeIds.includes(n.id) && n.data.nodeType !== 'context')
+    if (!sources.length) {
+      setNotice('请先框选或点击选择至少一个来源节点')
+      return
+    }
+    recordHistory()
+    const id = `out-${Date.now()}`
+    const output: Node<CanvasNodeData> = {
+      id,
+      type: 'amhNode',
+      position: { x: Math.max(...sources.map((n) => n.position.x)) + 300, y: sources[0].position.y },
+      data: { label: '合并上下文', nodeType: 'context', payload: {} },
+    }
+    const createdEdges = sources.map((n, i) =>
+      styledEdge({
+        id: `e-${n.id}-${id}-${i}-${Date.now()}`,
+        source: n.id,
+        target: id,
+        edgeType: 'include',
+        pinned: false,
+      }),
+    )
+    setNodes((cur) => [...cur, output])
+    setEdges((cur) => [...cur, ...createdEdges])
+    setOutputNodeId(id)
+    markDirty()
+  }, [selectedNodeIds, recordHistory, markDirty])
+
+  const renameNode = useCallback((node: Node<CanvasNodeData>) => {
+    const label = prompt('节点名称', String(node.data.label ?? node.id))
+    if (!label || !label.trim()) return
+    recordHistory()
+    setNodes((cur) => cur.map((n) => (n.id === node.id ? { ...n, data: { ...n.data, label: label.trim() } } : n)))
+    markDirty()
+  }, [recordHistory, markDirty])
+
+  const removeNode = useCallback((node: Node<CanvasNodeData>) => {
+    recordHistory()
+    setNodes((cur) => cur.filter((n) => n.id !== node.id))
+    setEdges((cur) => cur.filter((e) => e.source !== node.id && e.target !== node.id))
+    if (inspectedId === node.id) setInspectedId(null)
+    markDirty()
+  }, [recordHistory, inspectedId, markDirty])
+
+  const updateSelectedEdge = useCallback((patch: { edgeType?: EdgeKind; pinned?: boolean }) => {
+    if (!selectedEdgeId) return
+    recordHistory()
+    setEdges((cur) =>
+      cur.map((e) => {
+        if (e.id !== selectedEdgeId) return e
+        return styledEdge({
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          edgeType: patch.edgeType ?? (e.data?.edgeType ?? 'include'),
+          pinned: patch.pinned ?? Boolean(e.data?.pinned),
+        })
+      }),
+    )
+    markDirty()
+  }, [selectedEdgeId, recordHistory, markDirty])
+
+  const deleteSelectedEdge = useCallback(() => {
+    if (!selectedEdgeId) return
+    recordHistory()
+    setEdges((cur) => cur.filter((e) => e.id !== selectedEdgeId))
+    setSelectedEdgeId(null)
+    markDirty()
+  }, [selectedEdgeId, recordHistory, markDirty])
+
+  // ---- Pending items from SessionTrace ------------------------------------
+  const processPending = useCallback(async () => {
+    const pending = peekCanvasItems()
+    if (!pending.length || ingestingRef.current) return
+    ingestingRef.current = true
+    try {
+      const first = pending[0]
+      const targetMode = first.target_mode ?? 'current'
+      if (targetMode === 'new') {
+        await createCanvas(first.label ? `画布：${first.label.slice(0, 20)}` : '未命名画布', {
+          project_id: first.project_id ?? null,
+          task_id: null,
+        })
+      } else if (targetMode === 'existing' && first.target_canvas_id) {
+        await openCanvas(first.target_canvas_id)
+      } else if (!canvasRef.current) {
+        await createCanvas('未命名画布', { project_id: first.project_id ?? null, task_id: null })
+      }
+      recordHistory()
+      const { nodes: liveNodes } = graphRef.current
+      let output = liveNodes.find((n) => n.data.nodeType === 'context')
+      const additions: Node<CanvasNodeData>[] = []
+      const additionsEdges: Edge[] = []
+      if (!output) {
+        const outId = `out-${Date.now()}`
+        output = {
+          id: outId,
+          type: 'amhNode',
+          position: { x: 480, y: 120 },
+          data: { label: '上下文输出', nodeType: 'context', payload: {} },
+        }
+        additions.push(output)
+        setOutputNodeId(outId)
+      }
+      pending.forEach((item, index) => {
+        const id = `${item.kind}-${Date.now()}-${index}-${Math.floor(Math.random() * 1000)}`
+        const pos = { x: 40, y: 40 + (liveNodes.length + index) * 110 }
+        let payload: Record<string, unknown> = {}
+        let label = item.label || item.kind
+        if (item.kind === 'session') {
+          payload = { session_id: item.session_id, mode: 'snapshot' }
+        } else if (item.kind === 'excerpt') {
+          payload = { event_ids: item.event_ids ?? [] }
+          if (item.session_id) payload.session_id = item.session_id
+          if (item.ranges) payload.ranges = item.ranges
+        } else if (item.kind === 'memory') {
+          payload = { memory_id: item.memory_id, revision: item.revision ?? 1 }
+        } else if (item.kind === 'artifact') {
+          payload = { artifact_id: item.artifact_id }
+        }
+        additions.push({ id, type: 'amhNode', position: pos, data: { label, nodeType: item.kind, payload } })
+        additionsEdges.push(
+          styledEdge({ id: `e-${id}-${output!.id}`, source: id, target: output!.id, edgeType: 'include', pinned: false }),
+        )
+      })
+      setPendingToClearOnSave(true)
+      setNodes((cur) => [...cur, ...additions])
+      setEdges((cur) => [...cur, ...additionsEdges])
+      markDirty()
+      setNotice(`已加入 ${pending.length} 个来源节点，正在保存…`)
+    } finally {
+      ingestingRef.current = false
+    }
+  }, [createCanvas, openCanvas, recordHistory, markDirty])
+
+  useEffect(() => {
+    const onPending = () => void processPending()
+    window.addEventListener('amh:canvas-items', onPending)
+    onPending()
+    return () => window.removeEventListener('amh:canvas-items', onPending)
+  }, [processPending])
+
+  // ---- Canvas operations --------------------------------------------------
   async function saveAsCopy() {
     const current = canvasRef.current
-    if (!current || !taskId) return
+    if (!current) return
     try {
       const created = await api.createCanvas({
-        task_id: taskId,
+        task_id: current.task_id ?? null,
+        project_id: current.project_id ?? null,
         title: `${current.title ?? '画布'}（副本）`,
         graph: { nodes: businessNodes(graphRef.current.nodes), edges: businessEdges(graphRef.current.edges), viewport: {} },
       })
-      await loadCanvases(taskId)
+      if (pendingToClearOnSave) {
+        clearCanvasItems()
+        setPendingToClearOnSave(false)
+      }
+      await loadCanvases()
       await openCanvas(created.id)
       setNotice('已另存为新画布')
     } catch (error) {
@@ -427,230 +833,73 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
     }
   }
 
-  async function reloadCanvas() {
-    const current = canvasRef.current
-    if (!current) return
-    await openCanvas(current.id)
+  async function renameCanvasTitle() {
+    if (!canvasRef.current) return
+    const next = prompt('重命名画布', canvasRef.current.title ?? '未命名画布')
+    if (!next || !next.trim()) return
+    try {
+      await save(next.trim())
+      await loadCanvases()
+    } catch (error) {
+      setNotice(`重命名失败：${parseApiError(error).message}`)
+    }
   }
 
-  // ---- pending handoff items (History / Memories → Canvas) -----------------
-  const processPending = useCallback(async () => {
-    const pending = peekCanvasItems()
-    if (!pending.length) return
-    if (!taskId) {
-      const matched = pending.find((item) => item.task_id)?.task_id
-        ?? tasks.find((entry) => (entry.sessions ?? []).some((session: any) => session.id === pending[0].session_id))?.id
-      if (matched) {
-        setTaskId(matched)
-        return
-      }
-      if (tasksLoadedRef.current) {
-        setNotice(`有 ${pending.length} 个待加入的来源节点，请先选择一个任务。`)
-      }
-      return
-    }
-    if (ingestingRef.current) return
-    ingestingRef.current = true
+  async function associateWithTask(targetTaskId: string) {
+    if (!canvasRef.current) return
     try {
-      try {
-        await loadPromiseRef.current
-      } catch {
-        // loadCanvases failures are already logged
+      const current = (await save()) ?? canvasRef.current
+      const body = targetTaskId
+        ? { base_revision: current.current_revision, task_id: targetTaskId, request_id: `assoc-${Date.now()}` }
+        : { base_revision: current.current_revision, detach: true, request_id: `detach-${Date.now()}` }
+      const res = await api.associateCanvas(current.id, body)
+      await loadCanvases()
+      await openCanvas(res.canvas.id)
+      setNotice(targetTaskId ? '已关联任务' : '已解除任务关联')
+    } catch (error) {
+      const parsed = parseApiError(error)
+      if (parsed.code === 'INVALID_REFS_ON_ASSOCIATION') {
+        const current = canvasRef.current
+        const refs = Array.isArray(parsed.details?.invalid_refs) ? parsed.details.invalid_refs : []
+        const summary = refs.map((r: any) => `${r.node_id} (${r.reason})`).join('\n')
+        if (current && confirm(`切换/解除任务会导致以下引用失效：\n${summary}\n\n确认移除这些失效引用并继续吗？`)) {
+          const body = targetTaskId
+            ? { base_revision: current.current_revision, task_id: targetTaskId, remove_invalid_refs: true, request_id: `assoc-rm-${Date.now()}` }
+            : { base_revision: current.current_revision, detach: true, remove_invalid_refs: true, request_id: `detach-rm-${Date.now()}` }
+          const res = await api.associateCanvas(current.id, body)
+          await loadCanvases()
+          await openCanvas(res.canvas.id)
+          setNotice('已移除失效引用并更新关联')
+        }
+      } else {
+        setNotice(`关联失败：${parsed.message}`)
       }
-      if (!canvasRef.current || canvasRef.current.task_id !== taskId) {
-        const rows = await api.canvases(taskId)
-        if (canvasRef.current) {
-          // another flow opened a canvas while we waited
-        } else if (rows.length) {
-          setCanvases(rows)
-          await openCanvas(rows[0].id)
-        } else {
-          const outputId = `out-${Date.now()}`
-          const created = await api.createCanvas({
-            task_id: taskId,
-            title: '画布',
-            graph: {
-              nodes: [{ id: outputId, type: 'context', label: '上下文输出', data: {}, position: { x: 460, y: 80 } }],
-              edges: [],
-              viewport: {},
-            },
-          })
-          setCanvases(await api.canvases(taskId))
-          await openCanvas(created.id)
-        }
-      }
-      const items = consumeCanvasItems()
-      if (!items.length) return
-      recordHistory()
-      const { nodes: liveNodes } = graphRef.current
-      const output = liveNodes.find((node) => node.data.nodeType === 'context')
-      const additions: Node[] = []
-      const additionsEdges: Edge[] = []
-      items.forEach((item, index) => {
-        const id = `${item.kind}-${Date.now()}-${index}-${Math.floor(Math.random() * 1000)}`
-        const position = { x: 60 + (index % 3) * 240, y: 200 + Math.floor(index / 3) * 140 }
-        let nodeType = ''
-        let payload: Record<string, unknown> = {}
-        let label = item.label || item.kind
-        if (item.kind === 'session') {
-          nodeType = 'session'
-          payload = { session_id: item.session_id, mode: 'snapshot' }
-          label = item.label || 'session'
-        } else if (item.kind === 'excerpt') {
-          nodeType = 'excerpt'
-          payload = { event_ids: item.event_ids ?? [] }
-          if (item.session_id) payload.session_id = item.session_id
-          if (item.ranges) payload.ranges = item.ranges
-          label = item.label || `excerpt ${(item.event_ids ?? []).length}`
-        } else if (item.kind === 'memory') {
-          nodeType = 'memory'
-          const memory = memories.find((entry) => entry.id === item.memory_id)
-          payload = { memory_id: item.memory_id, revision: item.revision ?? memory?.current_revision ?? 1 }
-          label = item.label || memory?.subject || 'memory'
-        } else if (item.kind === 'artifact') {
-          nodeType = 'artifact'
-          payload = { artifact_id: item.artifact_id }
-          label = item.label || 'artifact'
-        }
-        if (!nodeType) return
-        additions.push({
-          id,
-          position,
-          data: { label, nodeType, payload },
-          type: nodeType === 'context' ? 'output' : 'default',
-        })
-        if (output) {
-          additionsEdges.push({
-            id: `e-${id}-${output.id}`,
-            source: id,
-            target: output.id,
-            label: 'include',
-            data: { edgeType: 'include', pinned: false },
-          })
-        }
+    }
+  }
+
+  async function createAndAssociateTask() {
+    if (!canvasRef.current) return
+    const title = prompt('新建任务标题', canvasRef.current.title || '新任务')
+    if (!title || !title.trim()) return
+    const objective = prompt('任务目标（可选）', '') || ''
+    const sessionIds = [...new Set(
+      graphRef.current.nodes.map((n) => n.data?.payload?.session_id).filter((id): id is string => Boolean(id)),
+    )]
+    const linkSessions = sessionIds.length > 0 && confirm(`是否将画布中引用的 ${sessionIds.length} 个会话关联到该任务？`) ? sessionIds : []
+    try {
+      const current = (await save()) ?? canvasRef.current
+      const res = await api.associateCanvas(current.id, {
+        base_revision: current.current_revision,
+        create_task: { title: title.trim(), objective: objective.trim() || null, project_id: current.project_id ?? null, session_ids: linkSessions },
+        request_id: `create-task-${Date.now()}`,
       })
-      if (!additions.length) return
-      setNodes((current) => [...current, ...additions])
-      if (additionsEdges.length) setEdges((current) => [...current, ...additionsEdges])
-      setNotice(`已加入 ${additions.length} 个来源节点`)
-    } finally {
-      ingestingRef.current = false
+      api.tasks().then(setTasks).catch(console.error)
+      await loadCanvases()
+      await openCanvas(res.canvas.id)
+      setNotice(`已创建并关联任务「${title.trim()}」`)
+    } catch (error) {
+      setNotice(`创建任务失败：${parseApiError(error).message}`)
     }
-  }, [taskId, tasks, memories, recordHistory])
-
-  useEffect(() => {
-    function onPending() {
-      void processPending()
-    }
-    window.addEventListener('amh:canvas-items', onPending)
-    onPending()
-    return () => window.removeEventListener('amh:canvas-items', onPending)
-  }, [processPending])
-
-  // ---- node / edge editing -----------------------------------------------
-  function addNode(type: string, refId?: string, position?: { x: number; y: number }) {
-    recordHistory()
-    const id = `${type}-${Date.now()}-${Math.floor(Math.random() * 1000)}`
-    let payload: Record<string, unknown> = {}
-    let label = type
-    if (type === 'session') {
-      payload = { session_id: refId, mode: 'snapshot' }
-      label = task?.sessions?.find((item: any) => item.id === refId)?.title || 'session'
-    } else if (type === 'memory') {
-      const memory = memories.find((item) => item.id === refId)
-      payload = { memory_id: refId, revision: memory?.current_revision ?? 1 }
-      label = memory?.subject || 'memory'
-    } else if (type === 'note') {
-      const text = prompt('本次交接补充说明（不会自动写入长期记忆）') || ''
-      if (!text.trim()) return
-      payload = { text }
-      label = text.slice(0, 32)
-    } else if (type === 'excerpt') {
-      const input = prompt('输入事件 ID（多个用逗号分隔）') || ''
-      const ids = input.split(',').map((item) => item.trim()).filter(Boolean)
-      if (!ids.length) return
-      payload = { event_ids: ids }
-      label = `excerpt ${ids.length}`
-    } else if (type === 'context') {
-      label = prompt('输出名称', '测试复现') || 'context output'
-    }
-    const node: Node = {
-      id,
-      position: position ?? { x: 80 + nodes.length * 24, y: 80 + nodes.length * 28 },
-      data: { label, nodeType: type, payload },
-      type: type === 'context' ? 'output' : 'default',
-    }
-    setNodes((current) => [...current, node])
-  }
-
-  function onDrop(event: ReactDragEvent<HTMLDivElement>) {
-    event.preventDefault()
-    const kind = event.dataTransfer.getData('application/amh-source')
-    const refId = event.dataTransfer.getData('text/plain')
-    if (!kind || !refId) return
-    const position = screenToFlowPosition({ x: event.clientX, y: event.clientY })
-    addNode(kind, refId, position)
-  }
-
-  function mergeSelection() {
-    const sources = nodes.filter((node) => selectedNodeIds.includes(node.id) && node.data.nodeType !== 'context')
-    if (!sources.length) return alert('请先选择一个或多个来源节点')
-    recordHistory()
-    const id = `out-${Date.now()}`
-    const output: Node = {
-      id,
-      position: { x: Math.max(...sources.map((node) => node.position.x)) + 260, y: sources[0].position.y },
-      data: { label: '合并上下文', nodeType: 'context', payload: {} },
-      type: 'output',
-    }
-    const createdEdges = sources.map((node, index) => ({
-      id: `e-${node.id}-${id}-${index}-${Date.now()}`,
-      source: node.id,
-      target: id,
-      label: 'include',
-      data: { edgeType: 'include', pinned: false },
-    }))
-    setNodes((current) => [...current, output])
-    setEdges((current) => [...current, ...createdEdges])
-    setOutputNodeId(id)
-  }
-
-  function renameNode(node: Node) {
-    const label = prompt('节点名称', String(node.data.label ?? node.id))
-    if (!label) return
-    recordHistory()
-    setNodes((current) => current.map((item) => item.id === node.id ? { ...item, data: { ...item.data, label } } : item))
-  }
-
-  function removeNode(node: Node) {
-    recordHistory()
-    setNodes((current) => current.filter((item) => item.id !== node.id))
-    setEdges((current) => current.filter((edge) => edge.source !== node.id && edge.target !== node.id))
-    if (selectedNode?.id === node.id) setInspectedId(null)
-  }
-
-  function locateSource(node: Node) {
-    const payload = node.data.payload ?? {}
-    const sessionId = payload.session_id
-    if (!sessionId) return
-    try {
-      localStorage.setItem('amh:history-focus', JSON.stringify({ session_id: sessionId, event_ids: payload.event_ids ?? [] }))
-    } catch {
-      // storage unavailable
-    }
-    navigateTo('History')
-  }
-
-  function updateSelectedEdge(patch: Record<string, unknown>) {
-    if (!selectedEdge) return
-    recordHistory()
-    setEdges((current) => current.map((edge) => edge.id === selectedEdge.id ? {
-      ...edge,
-      label: `${patch.edgeType ?? edge.data?.edgeType}${(patch.pinned ?? edge.data?.pinned) ? ' · pinned' : ''}`,
-      data: { ...edge.data, ...patch },
-      animated: (patch.edgeType ?? edge.data?.edgeType) === 'exclude',
-    } : edge))
-    setSelectedEdge(null)
   }
 
   async function previewOutput() {
@@ -658,21 +907,17 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
     setPreviewError('')
     try {
       const saved = await save()
-      const savedGraphSig = graphSignature(graphRef.current.nodes, graphRef.current.edges)
       const body = { ...previewRequest, canvas_revision: saved?.current_revision ?? canvasRef.current?.current_revision }
       const result = await api.previewContext(body)
       setPreview(result)
       setPreviewSignature(JSON.stringify(body))
-      setPreviewGraphSignature(savedGraphSig)
+      setPreviewGraphSignature(lastSavedRef.current)
     } catch (error) {
       setPreview(undefined)
-      setPreviewSignature('')
-      setPreviewGraphSignature('')
       const parsed = parseApiError(error)
       if (parsed.code === 'BUDGET_TOO_SMALL') {
-        const minimum = parsed.details?.minimum_required_tokens
-        const overflow = Array.isArray(parsed.details?.overflow_nodes) ? parsed.details.overflow_nodes.join(', ') : ''
-        setPreviewError(`预算不足：至少需要 ${minimum ?? '？'} tokens${overflow ? `，固定项：${overflow}` : ''}。请提高预算或取消固定/排除部分来源。`)
+        const min = parsed.details?.minimum_required_tokens
+        setPreviewError(`预算不足：至少需要 ${min ?? '？'} tokens，请提高预算或精简来源。`)
       } else {
         setPreviewError(`${parsed.code}: ${parsed.message}`)
       }
@@ -688,199 +933,558 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
         content_hash: preview.content_hash,
         request_id: `desktop-${preview.preview_id}`,
       })
-      setNotice('上下文快照已保存，可在 Handoffs 或 MCP 中读取。')
+      setNotice('快照已保存，可在 Handoffs 中查看。')
     } catch (error) {
-      const parsed = parseApiError(error)
-      setNotice(`保存快照失败：${parsed.code} ${parsed.message}`)
+      setNotice(`保存快照失败：${parseApiError(error).message}`)
     }
   }
 
-  const outputs = nodes.filter((node) => node.data.nodeType === 'context')
+  async function extractMemoriesFromOutput() {
+    const current = canvasRef.current
+    if (!current || !outputNodeId) return
+    try {
+      const saved = await save()
+      const rev = saved?.current_revision ?? current.current_revision
+      const isDraft = !current.project_id && !current.task_id
+      const res = await api.createMemoryRun({
+        canvas_id: current.id,
+        canvas_revision: rev,
+        output_node_id: outputNodeId,
+        mode: 'local',
+        persist: !isDraft,
+      })
+      if (res.preview_only) {
+        setMemoryPreview(res.candidates ?? [])
+        setNotice(`草稿本地预览 ${res.candidates?.length ?? 0} 条候选记忆（归属项目后可入库）`)
+      } else {
+        setMemoryPreview(null)
+        setNotice(`已提交记忆提取（${res.id}），请在 Memories 复核。`)
+      }
+    } catch (error) {
+      setNotice(`提取记忆失败：${parseApiError(error).message}`)
+    }
+  }
+
+  function locateSource(node: Node<CanvasNodeData>) {
+    const sid = node.data.payload?.session_id
+    if (!sid) return
+    try {
+      localStorage.setItem('amh:history-focus', JSON.stringify({ session_id: sid, event_ids: node.data.payload?.event_ids ?? [] }))
+    } catch {
+      // ignore
+    }
+    navigateTo('History')
+  }
+
+  const outputs = useMemo(() => nodes.filter((n) => n.data.nodeType === 'context'), [nodes])
   const query = sourceQuery.trim().toLowerCase()
-  const sourceSessions = (task?.sessions ?? []).filter((session: any) =>
-    !query || `${session.title ?? ''} ${session.provider ?? ''} ${session.id}`.toLowerCase().includes(query))
-  const sourceMemories = memories.filter((memory: any) =>
-    !query || `${memory.subject ?? ''} ${memory.content ?? ''} ${memory.kind ?? ''}`.toLowerCase().includes(query))
+  const baseSessions = onlyAssociatedTaskSources && task ? (task.sessions ?? []) : sessions
+  const sourceSessions = useMemo(
+    () =>
+      baseSessions.filter(
+        (s: any) => !query || `${s.title ?? ''} ${s.provider ?? ''} ${s.id}`.toLowerCase().includes(query),
+      ),
+    [baseSessions, query],
+  )
+  const sourceMemories = useMemo(
+    () =>
+      memories.filter((m: any) => {
+        if (onlyAssociatedTaskSources && activeTaskId && m.scope === 'task' && m.scope_id !== activeTaskId) return false
+        if (!activeTaskId && m.scope === 'task') return false
+        return !query || `${m.subject ?? ''} ${m.content ?? ''} ${m.kind ?? ''}`.toLowerCase().includes(query)
+      }),
+    [memories, onlyAssociatedTaskSources, activeTaskId, query],
+  )
 
   const saveLabel: Record<string, string> = {
-    idle: '', dirty: '未保存的修改', saving: '保存中…', saved: '已保存', error: '保存失败', conflict: '版本冲突',
+    idle: '',
+    dirty: '未保存',
+    saving: '保存中…',
+    saved: '已保存',
+    error: '保存失败',
+    conflict: '版本冲突',
   }
 
   return (
-    <div>
-      <PageHeader
-        eyebrow="Canvas Merge"
-        title="交接画布"
-        subtitle="以非破坏性方式选择会话、原文、记忆和备注，合并成可撤销、可追踪的上下文输出。"
-        actions={<button onClick={() => void createCanvas()} disabled={!taskId}>新建画布</button>}
-      />
-      <div className="card filter-panel">
-        <select value={taskId} onChange={(event) => { const next = event.target.value; if (next !== taskId) void guardDirtySwitch(() => setTaskId(next)) }}>
-          <option value="">选择任务</option>
-          {tasks.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
-        </select>
-        <select value={canvas?.id ?? ''} onChange={(event) => { const next = event.target.value; if (next) void guardDirtySwitch(() => void openCanvas(next)) }}>
-          <option value="">选择画布</option>
-          {canvases.map((item) => <option key={item.id} value={item.id}>{item.title} · r{item.current_revision}</option>)}
-        </select>
-        <button className="secondary" disabled={!taskId} onClick={() => addNode('context')}>添加输出</button>
-        <button className="secondary" disabled={!taskId} onClick={() => addNode('note')}>添加备注</button>
-        <button className="secondary" disabled={!taskId} onClick={() => addNode('excerpt')}>添加事件选段</button>
-        <button className="secondary" disabled={!canvas || !selectedNodeIds.length} onClick={mergeSelection}>合并为上下文</button>
-        <button className="secondary" disabled={!canvas} onClick={undo}>撤销</button>
-        <button className="secondary" disabled={!canvas} onClick={redo}>重做</button>
-        <button onClick={() => void save().catch(() => {})} disabled={!canvas || saveState === 'saving'}>保存画布</button>
-        <span className={`save-status ${saveState}`}>{saveLabel[saveState]}</span>
-      </div>
-      {notice && <div className="card muted">{notice}</div>}
-      {saveState === 'conflict' && (
-        <div className="conflict-banner">
-          <strong>版本冲突</strong>
-          <span className="muted">该画布已被其他窗口修改。可以另存副本保留本地修改，或放弃本地修改重新加载。</span>
-          <button className="secondary" onClick={() => void saveAsCopy()}>另存副本</button>
-          <button className="secondary" onClick={() => void reloadCanvas()}>放弃并重新加载</button>
-          <button className="secondary" onClick={() => void autosave()}>重试保存</button>
+    <div className="canvas-studio">
+      {/* Compact Aligned Top Bar */}
+      <header className="canvas-topbar">
+        <div className="canvas-topbar-left">
+          <select
+            className="canvas-select-main"
+            value={canvas?.id ?? ''}
+            onChange={(e) => {
+              const next = e.target.value
+              if (next) void guardDirtySwitch(() => void openCanvas(next))
+            }}
+          >
+            <option value="">选择画布（{canvases.length}）</option>
+            {canvases.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.title} · r{c.current_revision}{c.task_id ? '' : ' [独立]'}
+              </option>
+            ))}
+          </select>
+          <input
+            className="canvas-search-input"
+            placeholder="搜画布标题…"
+            value={canvasQuery}
+            onChange={(e) => setCanvasQuery(e.target.value)}
+          />
+          <select
+            className="canvas-select-sm"
+            value={projectFilter}
+            onChange={(e) => setProjectFilter(e.target.value)}
+          >
+            <option value="">全部项目</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))}
+          </select>
+          <label className="canvas-check-inline">
+            <input
+              type="checkbox"
+              checked={onlyUnassociated}
+              onChange={(e) => setOnlyUnassociated(e.target.checked)}
+            />
+            <span>未关联任务</span>
+          </label>
         </div>
-      )}
-      {saveState === 'error' && (
-        <div className="conflict-banner">
-          <strong>保存失败</strong>
-          <span className="muted">{notice}</span>
-          <button className="secondary" onClick={() => void autosave()}>重试保存</button>
+
+        <div className="canvas-topbar-right">
+          {canvas && (
+            <span className={`canvas-status-pill is-${saveState}`}>
+              {danglingIds.length > 0 ? `${danglingIds.length} 未连线` : (saveLabel[saveState] || `r${canvas.current_revision}`)}
+            </span>
+          )}
+          <button className="secondary" disabled={!canvas} onClick={() => void renameCanvasTitle()}>重命名</button>
+          <button className="secondary" disabled={!canvas || saveState === 'saving'} onClick={() => void save().catch(() => {})}>保存</button>
+          <button onClick={() => void guardDirtySwitch(() => void createCanvas())}>+ 新建画布</button>
         </div>
-      )}
-      {!canvas && <EmptyState text="选择任务并创建或打开画布。" />}
-      {canvas && (
-        <div className="canvas-layout canvas-layout-sources">
-          <div className="card canvas-sources">
-            <h2>来源</h2>
-            <input className="source-search" placeholder="搜索会话或记忆…" value={sourceQuery} onChange={(event) => setSourceQuery(event.target.value)} />
-            <div className="source-list">
-              {sourceSessions.map((session: any) => (
-                <div className="source-item" key={session.id} draggable
-                  onDragStart={(event) => { event.dataTransfer.setData('application/amh-source', 'session'); event.dataTransfer.setData('text/plain', session.id) }}>
-                  <div className="source-item-main">
-                    <strong>{session.title || session.id}</strong>
-                    <span>{session.provider || 'agent'} · {session.status || ''}</span>
-                  </div>
-                  <button className="secondary" onClick={() => addNode('session', session.id)}>添加</button>
-                </div>
-              ))}
-              {sourceMemories.map((memory: any) => (
-                <div className="source-item" key={memory.id} draggable
-                  onDragStart={(event) => { event.dataTransfer.setData('application/amh-source', 'memory'); event.dataTransfer.setData('text/plain', memory.id) }}>
-                  <div className="source-item-main">
-                    <strong>{memory.subject}</strong>
-                    <span>{memory.kind} · r{memory.current_revision} · {memory.state}</span>
-                  </div>
-                  <button className="secondary" onClick={() => addNode('memory', memory.id)}>添加</button>
-                </div>
-              ))}
-              {!sourceSessions.length && !sourceMemories.length && <p className="muted">没有匹配的来源。</p>}
+      </header>
+
+      {/* Main 3-Zone Workspace */}
+      {!canvas ? (
+        <div className="canvas-empty-wrap">
+          <EmptyState text="点击右上角「+ 新建画布」立即开始，或从左上角选择最近画布。" />
+        </div>
+      ) : (
+        <div className="canvas-workspace">
+          {/* Left Panel: Sources Drawer */}
+          <aside className="canvas-pane canvas-pane-left">
+            <div className="canvas-tabs">
+              <button className={leftTab === 'sessions' ? 'is-active' : ''} onClick={() => setLeftTab('sessions')}>
+                会话 ({sourceSessions.length})
+              </button>
+              <button className={leftTab === 'memories' ? 'is-active' : ''} onClick={() => setLeftTab('memories')}>
+                记忆 ({sourceMemories.length})
+              </button>
+              <button className={leftTab === 'tools' ? 'is-active' : ''} onClick={() => setLeftTab('tools')}>
+                节点
+              </button>
             </div>
-          </div>
-          <div className="card canvas-card" onDrop={onDrop} onDragOver={(event) => event.preventDefault()}>
-            <ReactFlow
-              nodes={nodes}
-              edges={edges}
-              onNodesChange={onNodesChange}
-              onEdgesChange={onEdgesChange}
-              onConnect={onConnect}
-              onEdgeClick={(_event, edge) => setSelectedEdge(edge)}
-              onNodeClick={(_event, node) => setInspectedId(node.id)}
-              onPaneClick={() => setInspectedId(null)}
-              onSelectionChange={({ nodes: selectedNodes }) => setSelectedNodeIds((selectedNodes ?? []).map((node) => node.id))}
-              onNodeDragStart={() => recordHistory()}
-              onNodesDelete={() => recordHistory()}
-              onEdgesDelete={() => recordHistory()}
-              onNodeDoubleClick={(_event, node) => renameNode(node)}
-              deleteKeyCode={['Backspace', 'Delete']}
-              fitView
-            >
-              <Background />
-              <Controls />
-            </ReactFlow>
-          </div>
-          <div className="card canvas-side">
-            <h2>输出与预览</h2>
-            {selectedNode && (
-              <div className="node-inspector">
-                <strong>{String(selectedNode.data.label ?? selectedNode.id)}</strong>
-                <span className="muted">{String(selectedNode.data.nodeType)} · {selectedNode.id}</span>
-                {selectedNode.data.nodeType === 'session' ? (
-                  <label>会话范围
-                    <select value={selectedNode.data.payload.mode ?? 'snapshot'} onChange={event => {
-                      const mode = event.target.value
-                      recordHistory()
-                      setNodes(current => current.map(node => {
-                        if (node.id !== selectedNode.id) return node
-                        const payload = { ...node.data.payload, mode }
-                        delete payload.event_ids
-                        return { ...node, data: { ...node.data, payload } }
-                      }))
-                    }}>
-                      <option value="snapshot">快照 · 保存时固定消息范围</option>
-                      <option value="live">实时 · 包含后续消息</option>
-                    </select>
-                    {!selectedNode.data.payload.mode && !selectedNode.data.payload.event_ids &&
-                      <small>旧版本当前实时读取，下次保存时固定范围。</small>}
-                  </label>
-                ) : <code>{JSON.stringify(selectedNode.data.payload ?? {})}</code>}
-                <div className="toolbar">
-                  <button className="secondary" onClick={() => renameNode(selectedNode)}>重命名</button>
-                  <button className="secondary" onClick={() => removeNode(selectedNode)}>删除节点</button>
-                  {selectedNode.data.payload?.session_id && (
-                    <button className="secondary" onClick={() => locateSource(selectedNode)}>在历史中定位</button>
+
+            {leftTab !== 'tools' && (
+              <div className="canvas-pane-controls">
+                <input
+                  placeholder={leftTab === 'sessions' ? '过滤会话标题或来源…' : '过滤记忆主题或内容…'}
+                  value={sourceQuery}
+                  onChange={(e) => setSourceQuery(e.target.value)}
+                />
+                <div className="canvas-pane-toggles">
+                  {activeProjectId && leftTab === 'sessions' && (
+                    <label className="canvas-check-inline">
+                      <input type="checkbox" checked={showAllSessions} onChange={(e) => setShowAllSessions(e.target.checked)} />
+                      <span>显示全部项目</span>
+                    </label>
+                  )}
+                  {activeTaskId && (
+                    <label className="canvas-check-inline">
+                      <input
+                        type="checkbox"
+                        checked={onlyAssociatedTaskSources}
+                        onChange={(e) => setOnlyAssociatedTaskSources(e.target.checked)}
+                      />
+                      <span>只看当前任务</span>
+                    </label>
                   )}
                 </div>
               </div>
             )}
-            {selectedEdge && (
-              <div className="edge-editor">
-                <strong>边：{selectedEdge.source} → {selectedEdge.target}</strong>
-                <div className="toolbar">
-                  <button className="secondary" onClick={() => updateSelectedEdge({ edgeType: 'include' })}>纳入</button>
-                  <button className="secondary" onClick={() => updateSelectedEdge({ edgeType: 'reference' })}>仅出处</button>
-                  <button className="secondary" onClick={() => updateSelectedEdge({ edgeType: 'exclude' })}>排除</button>
-                  <button className="secondary" onClick={() => updateSelectedEdge({ pinned: !selectedEdge.data?.pinned })}>固定/取消</button>
+
+            <div className="canvas-pane-scroll">
+              {leftTab === 'sessions' && (
+                <div className="canvas-source-list">
+                  {sourceSessions.map((s: any) => (
+                    <div
+                      key={s.id}
+                      className="canvas-source-card"
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData('application/amh-source', 'session')
+                        e.dataTransfer.setData('text/plain', s.id)
+                        e.dataTransfer.effectAllowed = 'copy'
+                      }}
+                    >
+                      <div className="canvas-source-card-top">
+                        <ProviderBadge value={s.provider || 'agent'} />
+                        {s.project_id && (
+                          <span className="canvas-mini-tag">{projectMap.get(s.project_id) ?? '项目'}</span>
+                        )}
+                        <button className="canvas-add-btn" title="加入画布并自动连线" onClick={() => addNode('session', s.id)}>
+                          +
+                        </button>
+                      </div>
+                      <div className="canvas-source-card-title" title={s.title || s.id}>
+                        {s.title || s.source_session_id || s.id}
+                      </div>
+                      <div className="canvas-source-card-meta">
+                        <span>{formatDateTime(s.updated_at || s.started_at)}</span>
+                      </div>
+                    </div>
+                  ))}
+                  {!sourceSessions.length && <p className="canvas-empty-hint">暂无匹配的会话记录。</p>}
                 </div>
-              </div>
-            )}
-            <select value={outputNodeId} onChange={(event) => setOutputNodeId(event.target.value)}>
-              <option value="">选择输出节点</option>
-              {outputs.map((node) => <option key={node.id} value={node.id}>{node.data.label}</option>)}
-            </select>
-            <div className="inline-form">
-              <input type="number" value={budget} onChange={(event) => setBudget(Number(event.target.value))} title="预算 tokens" />
-              <select value={purpose} onChange={(event) => setPurpose(event.target.value)}>
-                {PURPOSES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-              </select>
-            </div>
-            <div className="inline-form">
-              <input placeholder="目标 Agent（可选）" value={targetAgent} onChange={(event) => setTargetAgent(event.target.value)} />
-              <input placeholder="模型（可选，如 gpt-4o）" value={model} onChange={(event) => setModel(event.target.value)} />
-            </div>
-            <label className="check-row"><input type="checkbox" checked={strict} onChange={(event) => setStrict(event.target.checked)} /> 严格预算模式</label>
-            <label className="check-row"><input type="checkbox" checked={useLlm} onChange={(event) => setUseLlm(event.target.checked)} /> 允许本次远程压缩（需项目授权，失败回退本地）</label>
-            <button onClick={previewOutput} disabled={!outputNodeId}>生成预算预览</button>
-            {previewError && <div className="card muted">{previewError}</div>}
-            {previewStale && <div className="preview-stale">生成选项或画布已变更，请重新生成预览后再保存快照。</div>}
-            {preview && (
-              <>
-                <div className="muted">
-                  Token：{preview.budget?.actual_tokens}/{preview.budget?.effective_tokens} · {preview.budget?.counter}
-                  {preview.budget?.estimated ? '（估算）' : ''} · evidence {preview.evidence?.length ?? 0} · omitted {preview.omitted?.length ?? 0}
+              )}
+
+              {leftTab === 'memories' && (
+                <div className="canvas-source-list">
+                  {sourceMemories.map((m: any) => (
+                    <div
+                      key={m.id}
+                      className="canvas-source-card"
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData('application/amh-source', 'memory')
+                        e.dataTransfer.setData('text/plain', m.id)
+                        e.dataTransfer.effectAllowed = 'copy'
+                      }}
+                    >
+                      <div className="canvas-source-card-top">
+                        <span className="canvas-mini-tag">{m.kind}</span>
+                        <span className="canvas-mini-tag">r{m.current_revision}</span>
+                        <button className="canvas-add-btn" title="加入画布并自动连线" onClick={() => addNode('memory', m.id)}>
+                          +
+                        </button>
+                      </div>
+                      <div className="canvas-source-card-title" title={m.content}>{m.subject}</div>
+                      <div className="canvas-source-card-meta">{m.content?.slice(0, 56)}</div>
+                    </div>
+                  ))}
+                  {!sourceMemories.length && <p className="canvas-empty-hint">暂无可用已确认记忆。</p>}
                 </div>
-                {preview.generation?.use_llm && <div className="muted">已使用远程压缩{preview.generation?.local_fallback ? '（部分回退本地）' : ''}</div>}
-                {(preview.warnings ?? []).length > 0 && (
-                  <div className="muted">{preview.warnings.slice(0, 5).map((warning: string, index: number) => <div key={index}>⚠ {warning}</div>)}</div>
-                )}
-                <pre className="markdown canvas-preview">{preview.text}</pre>
-                <button onClick={commitPreview} disabled={previewStale}>按预览原文保存快照</button>
-              </>
-            )}
-            {!preview && <p className="muted">默认使用本地确定性合并；勾选远程压缩时也必须有项目授权，失败会回退本地。保存时复查来源和正文哈希，不会再次改写。</p>}
-          </div>
+              )}
+
+              {leftTab === 'tools' && (
+                <div className="canvas-tool-grid">
+                  <button className="canvas-tool-btn" onClick={() => addNode('note')}>
+                    <strong>📝 添加备注节点</strong>
+                    <span>补充本次交接说明，不写入长期记忆</span>
+                  </button>
+                  <button className="canvas-tool-btn" onClick={() => addNode('excerpt')}>
+                    <strong>✂️ 添加事件选段</strong>
+                    <span>按事件 ID 引入指定片段</span>
+                  </button>
+                  <button className="canvas-tool-btn" onClick={() => addNode('context')}>
+                    <strong>📤 添加输出节点</strong>
+                    <span>同一画布可并行多个不同用途的输出</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </aside>
+
+          {/* Center Stage: Mature ReactFlow Graph */}
+          <main
+            className="canvas-stage"
+            onDrop={onDrop}
+            onDragOver={(e) => {
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'copy'
+            }}
+          >
+            <ReactFlow
+              nodes={nodes}
+              edges={edges}
+              nodeTypes={CANVAS_NODE_TYPES}
+              onNodesChange={onNodesChange}
+              onEdgesChange={onEdgesChange}
+              onConnect={onConnect}
+              onEdgeClick={(_e, edge) => {
+                setSelectedEdgeId(edge.id)
+                setInspectedId(null)
+                setRightTab('properties')
+              }}
+              onNodeClick={(_e, node) => {
+                setInspectedId(node.id)
+                setSelectedEdgeId(null)
+                if (node.data.nodeType === 'context') {
+                  setOutputNodeId(node.id)
+                }
+              }}
+              onPaneClick={() => {
+                setInspectedId(null)
+                setSelectedEdgeId(null)
+              }}
+              onSelectionChange={({ nodes: sel }) => setSelectedNodeIds((sel ?? []).map((n) => n.id))}
+              onNodeDragStart={() => {
+                isDraggingRef.current = true
+                recordHistory()
+              }}
+              onNodeDragStop={() => {
+                isDraggingRef.current = false
+                markDirty()
+              }}
+              onNodesDelete={() => {
+                recordHistory()
+                markDirty()
+              }}
+              onEdgesDelete={() => {
+                recordHistory()
+                markDirty()
+              }}
+              onNodeDoubleClick={(_e, node) => renameNode(node)}
+              deleteKeyCode={['Backspace', 'Delete']}
+              snapToGrid
+              snapGrid={[16, 16]}
+              minZoom={0.25}
+              maxZoom={1.8}
+              proOptions={{ hideAttribution: true }}
+            >
+              <Background variant={BackgroundVariant.Dots} gap={20} size={1.2} />
+              <Controls showInteractive={false} />
+              <MiniMap
+                pannable
+                zoomable
+                nodeStrokeWidth={2}
+                style={{ width: 140, height: 92 }}
+              />
+
+              <Panel position="top-left" className="canvas-floating-toolbar">
+                <button className="secondary" onClick={() => addNode('note')}>+ 备注</button>
+                <button className="secondary" onClick={() => addNode('context')}>+ 输出</button>
+                <button className="secondary" onClick={autoLayout}>整理布局</button>
+                <button className="secondary" disabled={!selectedNodeIds.length} onClick={mergeSelection}>合并选中</button>
+                <button className="secondary" onClick={undo}>撤销</button>
+                <button className="secondary" onClick={redo}>重做</button>
+              </Panel>
+
+              {(notice || saveState === 'conflict' || saveState === 'error') && (
+                <Panel position="top-center" className={`canvas-floating-toast is-${saveState}`}>
+                  <span>{notice || (saveState === 'conflict' ? '画布版本冲突' : '保存失败')}</span>
+                  {saveState === 'conflict' && (
+                    <>
+                      <button className="secondary" onClick={() => void saveAsCopy()}>另存副本</button>
+                      <button className="secondary" onClick={() => void openCanvas(canvas.id)}>重新加载</button>
+                    </>
+                  )}
+                  {saveState === 'error' && (
+                    <button className="secondary" onClick={() => void save().catch(() => {})}>重试</button>
+                  )}
+                  <button className="canvas-toast-close" onClick={() => setNotice('')}>×</button>
+                </Panel>
+              )}
+            </ReactFlow>
+          </main>
+
+          {/* Right Panel: Output Preview & Properties */}
+          <aside className="canvas-pane canvas-pane-right">
+            <div className="canvas-tabs">
+              <button className={rightTab === 'preview' ? 'is-active' : ''} onClick={() => setRightTab('preview')}>
+                预览与产物
+              </button>
+              <button className={rightTab === 'properties' ? 'is-active' : ''} onClick={() => setRightTab('properties')}>
+                属性与关联
+              </button>
+            </div>
+
+            <div className="canvas-pane-scroll">
+              {rightTab === 'preview' ? (
+                <div className="canvas-panel-stack">
+                  <div className="canvas-field-grid">
+                    <label className="canvas-field">
+                      <span>输出节点</span>
+                      <select value={outputNodeId} onChange={(e) => setOutputNodeId(e.target.value)}>
+                        <option value="">选择输出…</option>
+                        {outputs.map((n) => (
+                          <option key={n.id} value={n.id}>{n.data.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="canvas-field">
+                      <span>输出目的</span>
+                      <select value={purpose} onChange={(e) => setPurpose(e.target.value)}>
+                        {PURPOSES.map((p) => (
+                          <option key={p.value} value={p.value}>{p.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="canvas-field">
+                      <span>预算 Tokens</span>
+                      <input type="number" min={100} step={500} value={budget} onChange={(e) => setBudget(Number(e.target.value))} />
+                    </label>
+                    <label className="canvas-field">
+                      <span>目标模型</span>
+                      <input placeholder="可选，如 gpt-4o" value={model} onChange={(e) => setModel(e.target.value)} />
+                    </label>
+                  </div>
+
+                  <label className="canvas-field">
+                    <span>目标 Agent（可选）</span>
+                    <input placeholder="例如 Codex / Claude Code" value={targetAgent} onChange={(e) => setTargetAgent(e.target.value)} />
+                  </label>
+
+                  <div className="canvas-check-stack">
+                    <label className="canvas-check-inline">
+                      <input type="checkbox" checked={strict} onChange={(e) => setStrict(e.target.checked)} />
+                      <span>严格预算模式</span>
+                    </label>
+                    <label className="canvas-check-inline">
+                      <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
+                      <span>允许远程压缩（需项目授权，失败回退本地）</span>
+                    </label>
+                  </div>
+
+                  <div className="canvas-btn-row">
+                    <button onClick={previewOutput} disabled={!outputNodeId}>生成预览</button>
+                    <button className="secondary" onClick={() => void extractMemoriesFromOutput()} disabled={!outputNodeId}>提取记忆</button>
+                  </div>
+
+                  {previewError && <div className="canvas-alert is-error">{previewError}</div>}
+                  {previewStale && <div className="canvas-alert is-warn">画布或参数已变更，请重新生成预览。</div>}
+
+                  {memoryPreview && (
+                    <div className="canvas-subcard">
+                      <strong>本地记忆候选预览（{memoryPreview.length} 条，未入库）</strong>
+                      {memoryPreview.map((c, idx) => (
+                        <div key={idx} className="canvas-mem-item">
+                          <span className="canvas-mini-tag">{c.kind}</span> {c.content}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {preview && (
+                    <div className="canvas-preview-box">
+                      <div className="canvas-preview-meta">
+                        <span>{preview.budget?.actual_tokens} / {preview.budget?.effective_tokens} tok</span>
+                        <span>证据 {preview.evidence?.length ?? 0}</span>
+                        <span>省略 {preview.omitted?.length ?? 0}</span>
+                      </div>
+                      <pre className="markdown canvas-preview-text">{preview.text}</pre>
+                      <div className="canvas-btn-row">
+                        <button
+                          className="secondary"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(preview.text)
+                            setNotice('已复制预览正文（未产生交接快照）')
+                          }}
+                        >
+                          复制正文
+                        </button>
+                        <button onClick={commitPreview} disabled={previewStale}>保存快照</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="canvas-panel-stack">
+                  <div className="canvas-subcard">
+                    <strong>画布归属与任务关联</strong>
+                    <div className="canvas-kv">
+                      <span>所属项目</span>
+                      <strong>{activeProjectId ? (projectMap.get(activeProjectId) ?? activeProjectId) : '未归属草稿（仅本地可见）'}</strong>
+                    </div>
+                    <label className="canvas-field">
+                      <span>关联任务</span>
+                      <select value={activeTaskId} onChange={(e) => void associateWithTask(e.target.value)}>
+                        <option value="">未关联（独立画布）</option>
+                        {tasks
+                          .filter((t) => !activeProjectId || !t.project_id || t.project_id === activeProjectId)
+                          .map((t) => (
+                            <option key={t.id} value={t.id}>{t.title}</option>
+                          ))}
+                      </select>
+                    </label>
+                    <div className="canvas-btn-row">
+                      <button className="secondary" onClick={() => void createAndAssociateTask()}>新建并关联任务</button>
+                      {activeTaskId && (
+                        <button className="secondary" onClick={() => void associateWithTask('')}>解除关联</button>
+                      )}
+                    </div>
+                  </div>
+
+                  {selectedEdge && (
+                    <div className="canvas-subcard">
+                      <strong>连线规则</strong>
+                      <div className="canvas-edge-pills">
+                        {(['include', 'reference', 'exclude'] as EdgeKind[]).map((kind) => (
+                          <button
+                            key={kind}
+                            className={selectedEdge.data?.edgeType === kind ? '' : 'secondary'}
+                            onClick={() => updateSelectedEdge({ edgeType: kind })}
+                          >
+                            {EDGE_LABELS[kind]}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="canvas-btn-row">
+                        <button
+                          className="secondary"
+                          onClick={() => updateSelectedEdge({ pinned: !selectedEdge.data?.pinned })}
+                        >
+                          {selectedEdge.data?.pinned ? '取消固定' : '固定优先保留'}
+                        </button>
+                        <button className="secondary" onClick={deleteSelectedEdge}>删除连线</button>
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedNode && (
+                    <div className="canvas-subcard">
+                      <strong>节点：{selectedNode.data.label}</strong>
+                      <span className="muted">{selectedNode.data.nodeType} · {selectedNode.id}</span>
+                      {selectedNode.data.nodeType === 'session' && (
+                        <label className="canvas-field">
+                          <span>会话范围</span>
+                          <select
+                            value={selectedNode.data.payload?.mode ?? 'snapshot'}
+                            onChange={(e) => {
+                              const mode = e.target.value
+                              recordHistory()
+                              setNodes((cur) =>
+                                cur.map((n) => {
+                                  if (n.id !== selectedNode.id) return n
+                                  const payload: Record<string, any> = { ...(n.data.payload ?? {}), mode }
+                                  delete payload.event_ids
+                                  return { ...n, data: { ...n.data, payload } }
+                                }),
+                              )
+                              markDirty()
+                            }}
+                          >
+                            <option value="snapshot">快照 · 保存时固定范围</option>
+                            <option value="live">实时 · 包含后续消息</option>
+                          </select>
+                        </label>
+                      )}
+                      <div className="canvas-btn-row">
+                        <button className="secondary" onClick={() => renameNode(selectedNode)}>重命名</button>
+                        <button className="secondary" onClick={() => removeNode(selectedNode)}>删除节点</button>
+                      </div>
+                      {selectedNode.data.payload?.session_id && (
+                        <button className="secondary" onClick={() => locateSource(selectedNode)}>在历史中定位</button>
+                      )}
+                    </div>
+                  )}
+
+                  {!selectedNode && !selectedEdge && (
+                    <p className="canvas-empty-hint">点击画布中的任意节点或连线，可在此调整详细属性。</p>
+                  )}
+                </div>
+              )}
+            </div>
+          </aside>
         </div>
       )}
     </div>

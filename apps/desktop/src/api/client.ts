@@ -80,6 +80,7 @@ export const api = {
   syncTranscript: (id: string) => request<any>(`/api/v1/sessions/${id}/sync-transcript`, { method: 'POST', body: JSON.stringify({}) }),
   events: (params = '') => request<any[]>(`/api/v1/events${params}`),
   tasks: () => request<any[]>('/api/v1/tasks'),
+  tasksWithTags: () => request<any[]>('/api/v1/tasks?include_tags=true'),
   createTask: (title: string, objective?: string, projectId?: string) =>
     request<any>('/api/v1/tasks', { method: 'POST', body: JSON.stringify({ title, objective, project_id: projectId || null }) }),
   updateTaskStatus: (taskId: string, status: string) =>
@@ -113,14 +114,27 @@ export const api = {
   memoryRun: (id: string) => request<any>(`/api/v1/memory-runs/${id}`),
   cancelMemoryRun: (id: string) => request<any>(`/api/v1/memory-runs/${id}/cancel`, { method: 'POST' }),
   retryMemoryRun: (id: string) => request<any>(`/api/v1/memory-runs/${id}/retry`, { method: 'POST' }),
-  canvases: (taskId: string) => request<any[]>(`/api/v1/canvases${qs({ task_id: taskId })}`),
+  canvases: (taskId?: string, params: Record<string, string | number | boolean | undefined> = {}) =>
+    request<any[]>(`/api/v1/canvases${qs({ task_id: taskId, ...params })}`),
+  canvasesPage: (params: Record<string, string | number | boolean | undefined> = {}) =>
+    request<any>(`/api/v1/canvases/page${qs(params)}`),
   createCanvas: (body: Record<string, unknown>) => request<any>('/api/v1/canvases', { method: 'POST', body: JSON.stringify(body) }),
   canvas: (id: string, revision?: number) => request<any>(`/api/v1/canvases/${id}${qs({ revision })}`),
   saveCanvas: (id: string, body: Record<string, unknown>) => request<any>(`/api/v1/canvases/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  associateCanvas: (id: string, body: Record<string, unknown>) =>
+    request<any>(`/api/v1/canvases/${id}/association`, { method: 'PATCH', body: JSON.stringify(body) }),
   previewCanvas: (id: string, revision: number, outputNodeId: string) =>
     request<any>(`/api/v1/canvases/${id}/preview`, { method: 'POST', body: JSON.stringify({ revision, output_node_id: outputNodeId }) }),
   previewContext: (body: Record<string, unknown>) => request<any>('/api/v1/contexts/preview', { method: 'POST', body: JSON.stringify(body) }),
   commitContext: (body: Record<string, unknown>) => request<any>('/api/v1/contexts/commit', { method: 'POST', body: JSON.stringify(body) }),
+  tags: (params: Record<string, string | number | boolean | undefined> = {}) => request<any[]>(`/api/v1/tags${qs(params)}`),
+  createTag: (body: Record<string, unknown>) => request<any>('/api/v1/tags', { method: 'POST', body: JSON.stringify(body) }),
+  objectTags: (objectType: 'task' | 'memory', objectId: string) =>
+    request<any[]>(`/api/v1/tags/bindings${qs({ object_type: objectType, object_id: objectId })}`),
+  suggestTags: (body: Record<string, unknown>) => request<any>('/api/v1/tags/suggest', { method: 'POST', body: JSON.stringify(body) }),
+  reviewTag: (body: Record<string, unknown>) => request<any>('/api/v1/tags/review', { method: 'POST', body: JSON.stringify(body) }),
+  searchObjects: (params: Record<string, string | number | boolean | undefined> = {}) =>
+    request<any>(`/api/v1/search/objects${qs(params)}`),
   policies: () => request<any>('/api/v1/settings/policies'),
   savePolicies: (body: Record<string, unknown>) => request<any>('/api/v1/settings/policies', { method: 'PUT', body: JSON.stringify(body) }),
   llmStatus: () => request<any>('/api/v1/llm/status'),

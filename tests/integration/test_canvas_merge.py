@@ -138,9 +138,10 @@ def test_exclusion_dominates_duplicate_upstream_paths_and_dangling_nodes_are_rej
         nodes=[CanvasNode(id="loose", type="note", data={"text": "未连接"}), CanvasNode(id="out", type="context")],
         edges=[],
     )
-    with pytest.raises(CanvasError) as exc:
-        engine.create_canvas(task_id, "悬空", dangling)
-    assert "dangling" in str(exc.value)
+    saved_dangling = engine.create_canvas(task_id, "悬空", dangling)
+    assert any("dangling" in w for w in saved_dangling["validation"]["warnings"])
+    dangling_preview = engine.preview(saved_dangling["id"], 1, "out")
+    assert "未连接" not in dangling_preview["text"]
     store.close()
 
 

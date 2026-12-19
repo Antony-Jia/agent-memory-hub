@@ -277,16 +277,30 @@ class SQLiteStore:
             except FileNotFoundError:
                 pass
 
+    def _table_count(self, table: str) -> int | None:
+        exists = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        if not exists:
+            return None
+        return int(self.conn.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"])
+
     def _apply_pending_migrations(self) -> None:
         current = self.schema_version()
         if current > SCHEMA_VERSION:
             raise RuntimeError(
                 f"database schema version {current} is newer than this application supports ({SCHEMA_VERSION})"
             )
+        rebuilt_tables = ("canvases", "canvas_revisions", "canvas_refs", "handoffs", "handoff_inputs", "memory_runs", "memory_batches")
         for version in range(current + 1, SCHEMA_VERSION + 1):
             resource = resources.files("services.core.database.migrations").joinpath(f"{version:03d}_v{version:02d}.sql")
             sql = resource.read_text(encoding="utf-8")
-            with self.conn:
+            before_counts = {t: self._table_count(t) for t in rebuilt_tables}
+            if self.conn.in_transaction:
+                self.conn.commit()
+            self.conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
                 for statement in self._sql_statements(sql):
                     try:
                         self.conn.execute(statement)
@@ -296,7 +310,25 @@ class SQLiteStore:
                         # without hiding real schema corruption.
                         if "duplicate column name" not in str(exc).lower():
                             raise
+                for table, before in before_counts.items():
+                    if before is not None:
+                        after = self._table_count(table)
+                        if after != before:
+                            raise RuntimeError(f"migration {version} changed row count of {table}: {before} -> {after}")
                 self.conn.execute("INSERT INTO schema_migrations(version) VALUES (?)", (version,))
+                self.conn.execute("COMMIT")
+            except BaseException:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+            finally:
+                self.conn.execute("PRAGMA foreign_keys=ON")
+            fk_issues = self.conn.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_issues:
+                raise RuntimeError(f"migration {version} failed foreign_key_check: {len(fk_issues)} violations")
+            qc = self.conn.execute("PRAGMA quick_check").fetchone()
+            if not qc or qc[0] != "ok":
+                raise RuntimeError(f"migration {version} failed quick_check: {qc[0] if qc else 'no result'}")
 
     @staticmethod
     def _sql_statements(sql: str) -> list[str]:
@@ -837,7 +869,20 @@ class SQLiteStore:
                     _json(task.metadata),
                 ),
             )
+            self._sync_task_fts_unlocked(task_id)
         return task_id
+
+    def _sync_task_fts_unlocked(self, task_id: str) -> None:
+        try:
+            row = self.conn.execute("SELECT id, title, objective, project_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+            self.conn.execute("DELETE FROM objects_fts WHERE object_type='task' AND object_id=?", (task_id,))
+            if row:
+                self.conn.execute(
+                    "INSERT INTO objects_fts(object_type,object_id,scope_id,title,body) VALUES ('task',?,?,?,?)",
+                    (row["id"], row["project_id"] or "", row["title"] or "", row["objective"] or ""),
+                )
+        except sqlite3.OperationalError:
+            pass
 
     def update_task_status(self, task_id: str, status: str) -> None:
         if status not in {"active", "pending", "completed", "failed", "archived"}:
@@ -1027,13 +1072,19 @@ class SQLiteStore:
             raise ValueError(f"unsupported handoff kind: {kind}")
 
         def _write() -> None:
+            project_id = record.project_id
+            if project_id is None and record.task_id:
+                row = self.conn.execute("SELECT project_id FROM tasks WHERE id=?", (record.task_id,)).fetchone()
+                if row:
+                    project_id = row["project_id"]
             save_seq = int(self.conn.execute("SELECT COALESCE(MAX(save_seq),0)+1 next FROM handoffs").fetchone()["next"])
             self.conn.execute(
-                """INSERT INTO handoffs(id,task_id,source_session_id,target_agent,package_version,content_json,content_markdown,kind,save_seq)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO handoffs(id,task_id,project_id,source_session_id,target_agent,package_version,content_json,content_markdown,kind,save_seq)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (
                     handoff_id,
                     record.task_id,
+                    project_id,
                     record.source_session_id,
                     record.target_agent,
                     record.package_version,
@@ -1076,6 +1127,8 @@ class SQLiteStore:
         Any failure rolls the whole transaction back, so a crash after creating
         the handoff can never leave an orphan snapshot behind.
         """
+        if record.task_id is None and not (canvas_id and canvas_revision is not None and output_node_id):
+            raise ValueError("INVALID_ARGUMENT: standalone handoff requires canvas_id, canvas_revision and output_node_id")
         with self._lock:
             if self.conn.in_transaction:
                 self.conn.commit()
@@ -1126,17 +1179,24 @@ class SQLiteStore:
         *,
         kind: str | None = None,
         output_node_id: str | None = None,
+        canvas_id: str | None = None,
+        project_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT handoffs.* FROM handoffs"
+        sql = "SELECT handoffs.*, handoff_inputs.canvas_id, handoff_inputs.canvas_revision, handoff_inputs.output_node_id, handoff_inputs.parent_handoff_id FROM handoffs LEFT JOIN handoff_inputs ON handoff_inputs.handoff_id=handoffs.id"
         params: list[Any] = []
         where: list[str] = []
         if output_node_id:
-            sql += " JOIN handoff_inputs ON handoff_inputs.handoff_id=handoffs.id"
             where.append("handoff_inputs.output_node_id=?")
             params.append(output_node_id)
+        if canvas_id:
+            where.append("handoff_inputs.canvas_id=?")
+            params.append(canvas_id)
         if task_id:
             where.append("handoffs.task_id=?")
             params.append(task_id)
+        if project_id:
+            where.append("handoffs.project_id=?")
+            params.append(project_id)
         if kind:
             where.append("handoffs.kind=?")
             params.append(kind)
@@ -1149,6 +1209,38 @@ class SQLiteStore:
         for row in rows:
             row["content_json"] = json.loads(row.get("content_json") or "{}")
         return rows
+
+    def latest_canvas_handoff(
+        self,
+        canvas_id: str,
+        output_node_id: str,
+        project_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Latest standalone handoff in the same (canvas, output, project_id) chain."""
+        with self._lock:
+            if project_id is None:
+                row = self.conn.execute(
+                    """SELECT handoffs.id FROM handoffs
+                       JOIN handoff_inputs ON handoff_inputs.handoff_id=handoffs.id
+                       WHERE handoffs.task_id IS NULL
+                         AND handoffs.project_id IS NULL
+                         AND handoff_inputs.canvas_id=?
+                         AND handoff_inputs.output_node_id=?
+                       ORDER BY handoffs.save_seq DESC LIMIT 1""",
+                    (canvas_id, output_node_id),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    """SELECT handoffs.id FROM handoffs
+                       JOIN handoff_inputs ON handoff_inputs.handoff_id=handoffs.id
+                       WHERE handoffs.task_id IS NULL
+                         AND handoffs.project_id=?
+                         AND handoff_inputs.canvas_id=?
+                         AND handoff_inputs.output_node_id=?
+                       ORDER BY handoffs.save_seq DESC LIMIT 1""",
+                    (project_id, canvas_id, output_node_id),
+                ).fetchone()
+        return self.get_handoff(str(row["id"])) if row else None
 
     def get_sync_cursor(self, source_id: str, source_path: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1533,6 +1625,7 @@ class SQLiteStore:
             params.append(task_id)
             with self._lock, self._write_tx():
                 self.conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id=?", params)
+                self._sync_task_fts_unlocked(task_id)
 
 
     def get_task_session_link(self, task_id: str, session_id: str, relation_type: str = "participant") -> dict[str, Any] | None:

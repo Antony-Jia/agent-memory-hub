@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 
 class ContextPreviewRequest(BaseModel):
-    task_id: str
+    task_id: str | None = None
     canvas_id: str | None = None
     canvas_revision: int | None = None
     output_node_id: str | None = None

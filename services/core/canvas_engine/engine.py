@@ -5,8 +5,9 @@ import json
 import uuid
 from typing import Any
 
-from packages.contracts.canvases import CanvasGraph, CanvasSaveRequest
+from packages.contracts.canvases import CanvasAssociationRequest, CanvasGraph, CanvasNode, CanvasSaveRequest
 from packages.contracts.events import utcnow
+from packages.contracts.tasks import Task
 from services.core.database.store import SQLiteStore, _json
 
 
@@ -58,36 +59,76 @@ def _intervals_overlap(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> bo
 
 
 class CanvasError(ValueError):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None):
         super().__init__(message)
         self.code = code
+        self.details = details or {}
 
 
 class CanvasEngine:
     def __init__(self, store: SQLiteStore):
         self.store = store
 
-    def create_canvas(self, task_id: str, title: str, graph: CanvasGraph | None = None) -> dict[str, Any]:
-        if not self.store.get_task(task_id):
-            raise KeyError("task not found")
+    def _project_exists(self, project_id: str) -> bool:
+        with self.store._lock:
+            return self.store.conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is not None
+
+    def create_canvas(
+        self,
+        task_id: str | None = None,
+        title: str = "未命名画布",
+        graph: CanvasGraph | None = None,
+        *,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        resolved_project_id = project_id
+        if task_id is not None:
+            task = self.store.get_task(task_id)
+            if not task:
+                raise KeyError("task not found")
+            if resolved_project_id and task.get("project_id") and resolved_project_id != task.get("project_id"):
+                raise CanvasError("INVALID_ARGUMENT", "project_id does not match task project")
+            resolved_project_id = task.get("project_id")
+        elif resolved_project_id is not None:
+            if not self._project_exists(resolved_project_id):
+                raise KeyError("project not found")
         graph = graph or CanvasGraph()
-        errors, warnings = self.validate_graph(task_id, graph)
+        errors, warnings, inferred_project_id = self.validate_graph_for_scope(
+            project_id=resolved_project_id,
+            task_id=task_id,
+            graph=graph,
+            raise_missing=True,
+        )
         if errors:
             raise CanvasError("INVALID_ARGUMENT", "; ".join(errors))
+        if resolved_project_id is None and task_id is None and inferred_project_id is not None:
+            resolved_project_id = inferred_project_id
         canvas_id = str(uuid.uuid4())
         graph_data = graph.model_dump(mode="json")
         now = utcnow().isoformat()
         with self.store._lock, self.store._write_tx():
             self.store.conn.execute(
-                "INSERT INTO canvases(id,task_id,title,current_revision,created_at,updated_at) VALUES (?,?,?,?,?,?)",
-                (canvas_id, task_id, title, 1, now, now),
+                "INSERT INTO canvases(id,task_id,project_id,title,current_revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+                (canvas_id, task_id, resolved_project_id, title or "未命名画布", 1, now, now),
             )
-            self._insert_revision(canvas_id, 1, graph_data)
+            self._insert_revision(
+                canvas_id,
+                1,
+                graph_data,
+                project_id=resolved_project_id,
+                task_id=task_id,
+            )
         return self.get_canvas(canvas_id) or {}
 
     def _insert_revision(
-        self, canvas_id: str, revision: int, graph_data: dict[str, Any],
+        self,
+        canvas_id: str,
+        revision: int,
+        graph_data: dict[str, Any],
         previous: dict[str, Any] | None = None,
+        *,
+        project_id: str | None = None,
+        task_id: str | None = None,
     ) -> None:
         # Autosave can send the original node again without server-generated IDs.
         prior = {n["id"]: n["data"] for n in (previous or {}).get("nodes", []) if n["type"] == "session"}
@@ -110,8 +151,8 @@ class CanvasEngine:
                 )]
         graph_hash = stable_hash(graph_data)
         self.store.conn.execute(
-            "INSERT INTO canvas_revisions(canvas_id,revision,graph_json,graph_hash) VALUES (?,?,?,?)",
-            (canvas_id, revision, _json(graph_data), graph_hash),
+            "INSERT INTO canvas_revisions(canvas_id,revision,graph_json,graph_hash,project_id,task_id) VALUES (?,?,?,?,?,?)",
+            (canvas_id, revision, _json(graph_data), graph_hash, project_id, task_id),
         )
         for node in graph_data.get("nodes", []):
             ref_type = node.get("type")
@@ -133,14 +174,42 @@ class CanvasEngine:
                     (canvas_id, revision, node["id"], ref_type, str(ref_id), ref_revision),
                 )
 
-    def list_canvases(self, task_id: str, limit: int = 20) -> list[dict[str, Any]]:
-        return self.canvas_page(task_id, limit)["items"]
+    def list_canvases(self, task_id: str | None = None, limit: int = 20, *, project_id: str | None = None, unassociated: bool = False, query: str | None = None) -> list[dict[str, Any]]:
+        return self.canvas_page(task_id=task_id, limit=limit, project_id=project_id, unassociated=unassociated, query=query)["items"]
 
-    def canvas_page(self, task_id: str, limit: int, cursor: str | None = None, *, scope: str = "") -> dict[str, Any]:
+    def canvas_page(
+        self,
+        task_id: str | None = None,
+        limit: int = 20,
+        cursor: str | None = None,
+        *,
+        scope: str = "",
+        project_id: str | None = None,
+        unassociated: bool = False,
+        query: str | None = None,
+    ) -> dict[str, Any]:
         size = max(1, min(limit, 100))
-        args: list[Any] = [task_id]
-        boundary = ""
-        binding = {"kind": "canvas-list", "task": task_id, "scope": scope}
+        args: list[Any] = []
+        where: list[str] = []
+        if task_id:
+            where.append("c.task_id=?")
+            args.append(task_id)
+        if unassociated:
+            where.append("c.task_id IS NULL")
+        if project_id:
+            where.append("c.project_id=?")
+            args.append(project_id)
+        if query:
+            where.append("c.title LIKE ?")
+            args.append(f"%{query.strip()}%")
+        binding = {
+            "kind": "canvas-list",
+            "task": task_id,
+            "project": project_id,
+            "unassociated": bool(unassociated),
+            "query": query or "",
+            "scope": scope,
+        }
         if cursor:
             try:
                 token = self.store._decode_cursor(cursor)
@@ -150,14 +219,15 @@ class CanvasEngine:
                     raise ValueError
             except ValueError as exc:
                 raise CanvasError("STALE_CURSOR", "canvas query or authorization changed") from exc
-            boundary = " AND (c.updated_at, c.id) < (?, ?)"
+            where.append("(c.updated_at, c.id) < (?, ?)")
             args.extend([token["updated_at"], token["id"]])
+        sql = """SELECT c.*, r.graph_json FROM canvases c JOIN canvas_revisions r
+                 ON r.canvas_id=c.id AND r.revision=c.current_revision"""
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY c.updated_at DESC, c.id DESC LIMIT ?"
         with self.store._lock:
-            rows = self.store.conn.execute(
-                """SELECT c.*, r.graph_json FROM canvases c JOIN canvas_revisions r
-                   ON r.canvas_id=c.id AND r.revision=c.current_revision WHERE c.task_id=?"""
-                + boundary + " ORDER BY c.updated_at DESC, c.id DESC LIMIT ?", (*args, size + 1)
-            ).fetchall()
+            rows = self.store.conn.execute(sql, (*args, size + 1)).fetchall()
         items = []
         for row in rows[:size]:
             item = dict(row)
@@ -174,18 +244,30 @@ class CanvasEngine:
             row = self.store.conn.execute("SELECT * FROM canvases WHERE id=?", (canvas_id,)).fetchone()
             if not row:
                 return None
-            revision = revision or int(row["current_revision"])
+            requested_revision = revision or int(row["current_revision"])
             rev = self.store.conn.execute(
                 "SELECT * FROM canvas_revisions WHERE canvas_id=? AND revision=?",
-                (canvas_id, revision),
+                (canvas_id, requested_revision),
             ).fetchone()
             if not rev:
                 return None
         graph = json.loads(rev["graph_json"] or "{}")
-        errors, warnings = self.validate_graph(row["task_id"], CanvasGraph.model_validate(graph), raise_missing=False)
+        # Historical revisions preserve the ownership recorded at that revision.
+        rev_project_id = rev["project_id"] if "project_id" in rev.keys() else row["project_id"]
+        rev_task_id = rev["task_id"] if "task_id" in rev.keys() else row["task_id"]
+        errors, warnings, _inferred = self.validate_graph_for_scope(
+            project_id=rev_project_id,
+            task_id=rev_task_id,
+            graph=CanvasGraph.model_validate(graph),
+            raise_missing=False,
+        )
         return {
             **dict(row),
-            "revision": revision,
+            "project_id": rev_project_id,
+            "task_id": rev_task_id,
+            "current_project_id": row["project_id"],
+            "current_task_id": row["task_id"],
+            "revision": requested_revision,
             "graph": graph,
             "graph_hash": rev["graph_hash"],
             "validation": {"errors": errors, "warnings": warnings},
@@ -197,26 +279,276 @@ class CanvasEngine:
             raise KeyError("canvas not found")
         if int(canvas["current_revision"]) != int(request.base_revision):
             raise CanvasError("REVISION_CONFLICT", "canvas revision changed")
+        target_project_id = canvas.get("project_id")
+        if request.project_id is not None:
+            if canvas.get("task_id") and target_project_id and request.project_id != target_project_id:
+                raise CanvasError("INVALID_ARGUMENT", "cannot change project_id while associated with a task")
+            if not self._project_exists(request.project_id):
+                raise KeyError("project not found")
+            target_project_id = request.project_id
         graph = CanvasGraph(nodes=request.nodes, edges=request.edges, viewport=request.viewport)
-        errors, warnings = self.validate_graph(canvas["task_id"], graph)
+        errors, warnings, inferred_project_id = self.validate_graph_for_scope(
+            project_id=target_project_id,
+            task_id=canvas.get("task_id"),
+            graph=graph,
+            raise_missing=True,
+        )
         if errors:
             raise CanvasError("INVALID_ARGUMENT", "; ".join(errors))
+        if target_project_id is None and canvas.get("task_id") is None and inferred_project_id is not None:
+            target_project_id = inferred_project_id
         revision = int(canvas["current_revision"]) + 1
         graph_data = graph.model_dump(mode="json")
         with self.store._lock, self.store._write_tx():
-            self._insert_revision(canvas_id, revision, graph_data, canvas["graph"])
+            self._insert_revision(
+                canvas_id,
+                revision,
+                graph_data,
+                canvas["graph"],
+                project_id=target_project_id,
+                task_id=canvas.get("task_id"),
+            )
             self.store.conn.execute(
-                "UPDATE canvases SET current_revision=?, title=COALESCE(?,title), updated_at=? WHERE id=?",
-                (revision, request.title, utcnow().isoformat(), canvas_id),
+                "UPDATE canvases SET current_revision=?, project_id=?, title=COALESCE(?,title), updated_at=? WHERE id=?",
+                (revision, target_project_id, request.title, utcnow().isoformat(), canvas_id),
             )
         return self.get_canvas(canvas_id) or {}
 
-    def validate_graph(self, task_id: str, graph: CanvasGraph, *, raise_missing: bool = True) -> tuple[list[str], list[str]]:
+    def _invalid_refs_for_target(
+        self,
+        graph: CanvasGraph,
+        *,
+        target_project_id: str | None,
+        target_task_id: str | None,
+    ) -> list[dict[str, Any]]:
+        invalid_refs: list[dict[str, Any]] = []
+        for node in graph.nodes:
+            data = node.data or {}
+            if node.type == "memory":
+                memory_id = str(data.get("memory_id") or "")
+                try:
+                    from services.core.memory_engine.engine import MemoryEngine
+
+                    memory = MemoryEngine(self.store).get_memory(memory_id)
+                except Exception:
+                    memory = None
+                if not memory:
+                    continue
+                if memory.get("scope") == "task" and memory.get("scope_id") != target_task_id:
+                    invalid_refs.append({
+                        "node_id": node.id,
+                        "type": "memory",
+                        "ref_id": memory_id,
+                        "reason": "task-private memory cannot be referenced outside its owning task",
+                    })
+                elif memory.get("scope") == "project" and target_project_id and memory.get("scope_id") != target_project_id:
+                    invalid_refs.append({
+                        "node_id": node.id,
+                        "type": "memory",
+                        "ref_id": memory_id,
+                        "reason": "cross-project memory reference",
+                    })
+            elif node.type == "session":
+                session = self.store.get_session(str(data.get("session_id") or ""))
+                if session and target_project_id and session.get("project_id") and session.get("project_id") != target_project_id:
+                    invalid_refs.append({
+                        "node_id": node.id,
+                        "type": "session",
+                        "ref_id": str(data.get("session_id") or ""),
+                        "reason": "cross-project session reference",
+                    })
+            elif node.type == "excerpt":
+                for event_id in data.get("event_ids") or []:
+                    event = self.store.get_event(str(event_id))
+                    if event and target_project_id:
+                        session = self.store.get_session(str(event.get("session_id") or "")) or {}
+                        if session.get("project_id") and session.get("project_id") != target_project_id:
+                            invalid_refs.append({
+                                "node_id": node.id,
+                                "type": "excerpt",
+                                "ref_id": str(event_id),
+                                "reason": "cross-project excerpt reference",
+                            })
+                            break
+        return invalid_refs
+
+    def associate_canvas(self, canvas_id: str, request: CanvasAssociationRequest) -> dict[str, Any]:
+        modes = int(bool(request.task_id)) + int(request.create_task is not None) + int(bool(request.detach))
+        if modes != 1:
+            raise CanvasError("INVALID_ARGUMENT", "exactly one of task_id, create_task, or detach must be specified")
+        operation = f"canvas-associate:{canvas_id}"
+        input_hash = stable_hash(request.model_dump(mode="json", exclude={"request_id"}))
+        if request.request_id:
+            existing = self.store.get_request_key(operation, request.request_id)
+            if existing:
+                if existing["input_hash"] != input_hash:
+                    raise CanvasError("REVISION_CONFLICT", "request_id was already used with different input")
+                if existing.get("result_id"):
+                    try:
+                        saved = json.loads(str(existing["result_id"]))
+                        canvas_out = self.get_canvas(canvas_id, saved.get("revision"))
+                        if canvas_out:
+                            return {"canvas": canvas_out, "task_id": saved.get("task_id"), "removed_node_ids": saved.get("removed_node_ids", [])}
+                    except (ValueError, TypeError):
+                        pass
+
+        with self.store._lock:
+            if self.store.conn.in_transaction:
+                self.store.conn.commit()
+            self.store.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.store.conn.execute("SELECT * FROM canvases WHERE id=?", (canvas_id,)).fetchone()
+                if not row:
+                    raise KeyError("canvas not found")
+                if int(row["current_revision"]) != int(request.base_revision):
+                    raise CanvasError("REVISION_CONFLICT", "canvas revision changed")
+                rev = self.store.conn.execute(
+                    "SELECT * FROM canvas_revisions WHERE canvas_id=? AND revision=?",
+                    (canvas_id, int(row["current_revision"])),
+                ).fetchone()
+                graph = CanvasGraph.model_validate(json.loads(rev["graph_json"] or "{}"))
+                current_project_id = row["project_id"]
+                target_task_id: str | None = None
+                target_project_id: str | None = current_project_id
+                created_task_id: str | None = None
+
+                if request.detach:
+                    target_task_id = None
+                    target_project_id = current_project_id
+                elif request.task_id:
+                    task = self.store.get_task(request.task_id)
+                    if not task:
+                        raise KeyError("task not found")
+                    task_project_id = task.get("project_id")
+                    if current_project_id and task_project_id and current_project_id != task_project_id:
+                        raise CanvasError("INVALID_ARGUMENT", "cannot associate canvas with a task from another project")
+                    if task_project_id is None and current_project_id is not None:
+                        raise CanvasError("INVALID_ARGUMENT", "unattributed legacy task can only be used in unattributed local scope")
+                    target_task_id = task["id"]
+                    target_project_id = task_project_id
+                elif request.create_task is not None:
+                    ct = request.create_task
+                    if not ct.title or not ct.title.strip():
+                        raise CanvasError("INVALID_ARGUMENT", "create_task.title is required")
+                    ct_project_id = ct.project_id if ct.project_id is not None else current_project_id
+                    if current_project_id and ct_project_id and current_project_id != ct_project_id:
+                        raise CanvasError("INVALID_ARGUMENT", "create_task.project_id conflicts with canvas project")
+                    if ct_project_id is not None and not self._project_exists(ct_project_id):
+                        raise KeyError("project not found")
+                    for sid in ct.session_ids:
+                        sess = self.store.get_session(sid)
+                        if not sess:
+                            raise CanvasError("INVALID_ARGUMENT", f"session not found: {sid}")
+                        if ct_project_id and sess.get("project_id") and sess.get("project_id") != ct_project_id:
+                            raise CanvasError("INVALID_ARGUMENT", f"cross-project session cannot be linked to new task: {sid}")
+                    target_project_id = ct_project_id
+                    # Validate invalid refs BEFORE creating task
+                    invalid_refs = self._invalid_refs_for_target(
+                        graph, target_project_id=target_project_id, target_task_id=None
+                    )
+                    if invalid_refs and not request.remove_invalid_refs:
+                        raise CanvasError(
+                            "INVALID_REFS_ON_ASSOCIATION",
+                            "canvas contains references that are invalid under the target association",
+                            {"invalid_refs": invalid_refs},
+                        )
+                    created_task_id = self.store.create_task(
+                        Task(title=ct.title.strip(), objective=ct.objective, project_id=target_project_id)
+                    )
+                    for sid in ct.session_ids:
+                        self.store.link_task_session(created_task_id, sid)
+                    target_task_id = created_task_id
+
+                invalid_refs = self._invalid_refs_for_target(
+                    graph, target_project_id=target_project_id, target_task_id=target_task_id
+                )
+                removed_node_ids: list[str] = []
+                if invalid_refs:
+                    if not request.remove_invalid_refs:
+                        raise CanvasError(
+                            "INVALID_REFS_ON_ASSOCIATION",
+                            "canvas contains references that are invalid under the target association",
+                            {"invalid_refs": invalid_refs},
+                        )
+                    remove_set = {item["node_id"] for item in invalid_refs}
+                    removed_node_ids = sorted(remove_set)
+                    graph = CanvasGraph(
+                        nodes=[n for n in graph.nodes if n.id not in remove_set],
+                        edges=[e for e in graph.edges if e.source not in remove_set and e.target not in remove_set],
+                        viewport=graph.viewport,
+                    )
+
+                errors, _warnings, inferred_project_id = self.validate_graph_for_scope(
+                    project_id=target_project_id,
+                    task_id=target_task_id,
+                    graph=graph,
+                    raise_missing=True,
+                )
+                if errors:
+                    raise CanvasError("INVALID_ARGUMENT", "; ".join(errors))
+                if target_project_id is None and target_task_id is None and inferred_project_id is not None:
+                    target_project_id = inferred_project_id
+
+                new_revision = int(row["current_revision"]) + 1
+                graph_data = graph.model_dump(mode="json")
+                self._insert_revision(
+                    canvas_id,
+                    new_revision,
+                    graph_data,
+                    json.loads(rev["graph_json"] or "{}"),
+                    project_id=target_project_id,
+                    task_id=target_task_id,
+                )
+                self.store.conn.execute(
+                    "UPDATE canvases SET task_id=?, project_id=?, current_revision=?, updated_at=? WHERE id=?",
+                    (target_task_id, target_project_id, new_revision, utcnow().isoformat(), canvas_id),
+                )
+                if request.request_id:
+                    self.store.save_request_key(
+                        operation,
+                        request.request_id,
+                        input_hash,
+                        json.dumps({"revision": new_revision, "task_id": target_task_id, "removed_node_ids": removed_node_ids}),
+                    )
+                self.store.conn.execute("COMMIT")
+            except BaseException:
+                if self.store.conn.in_transaction:
+                    self.store.conn.execute("ROLLBACK")
+                raise
+        return {
+            "canvas": self.get_canvas(canvas_id) or {},
+            "task_id": target_task_id,
+            "created_task_id": created_task_id,
+            "removed_node_ids": removed_node_ids,
+        }
+
+    def validate_graph(self, task_id: str | None, graph: CanvasGraph, *, raise_missing: bool = True) -> tuple[list[str], list[str]]:
+        task = self.store.get_task(task_id) if task_id else None
+        project_id = (task or {}).get("project_id")
+        errors, warnings, _inferred = self.validate_graph_for_scope(
+            project_id=project_id,
+            task_id=task_id,
+            graph=graph,
+            raise_missing=raise_missing,
+        )
+        return errors, warnings
+
+    def validate_graph_for_scope(
+        self,
+        *,
+        project_id: str | None,
+        task_id: str | None,
+        graph: CanvasGraph,
+        raise_missing: bool = True,
+    ) -> tuple[list[str], list[str], str | None]:
         errors: list[str] = []
         warnings: list[str] = []
         node_ids: set[str] = set()
-        task = self.store.get_task(task_id) or {}
-        project_id = task.get("project_id")
+        if project_id is None and task_id:
+            task = self.store.get_task(task_id) or {}
+            project_id = task.get("project_id")
+        attributed_projects: set[str] = set()
+        has_unattributed_source = False
         for node in graph.nodes:
             if node.id in node_ids:
                 errors.append(f"duplicate node id: {node.id}")
@@ -231,16 +563,27 @@ class CanvasEngine:
                 session = self.store.get_session(str(data.get("session_id") or ""))
                 if not session:
                     (errors if raise_missing else warnings).append(f"missing session reference on {node.id}")
-                elif project_id and session.get("project_id") and session.get("project_id") != project_id:
-                    errors.append(f"cross-project session reference on {node.id}")
+                else:
+                    sess_pid = session.get("project_id")
+                    if sess_pid:
+                        attributed_projects.add(str(sess_pid))
+                    else:
+                        has_unattributed_source = True
+                    if project_id and sess_pid and sess_pid != project_id:
+                        errors.append(f"cross-project session reference on {node.id}")
             elif node.type == "excerpt":
                 for event_id in data.get("event_ids") or []:
                     event = self.store.get_event(str(event_id))
                     if not event:
                         (errors if raise_missing else warnings).append(f"missing event reference {event_id} on {node.id}")
-                    elif project_id:
+                    else:
                         session = self.store.get_session(str(event.get("session_id") or "")) or {}
-                        if session.get("project_id") and session.get("project_id") != project_id:
+                        sess_pid = session.get("project_id")
+                        if sess_pid:
+                            attributed_projects.add(str(sess_pid))
+                        else:
+                            has_unattributed_source = True
+                        if project_id and sess_pid and sess_pid != project_id:
                             errors.append(f"cross-project event reference on {node.id}")
             elif node.type == "memory":
                 memory_id = str(data.get("memory_id") or "")
@@ -252,14 +595,18 @@ class CanvasEngine:
                     memory = None
                 if not memory:
                     (errors if raise_missing else warnings).append(f"missing memory reference on {node.id}")
-                elif memory.get("scope") == "project" and project_id and memory.get("scope_id") != project_id:
-                    errors.append(f"cross-project memory reference on {node.id}")
-                elif memory.get("scope") == "task" and memory.get("scope_id") != task_id:
-                    errors.append(f"cross-task memory reference on {node.id}")
-                elif data.get("revision") and int(data["revision"]) != int(memory["current_revision"]):
-                    warnings.append(f"memory revision changed on {node.id}")
-                elif memory.get("state") in {"superseded", "expired", "archived", "rejected"} or (memory.get("expires_at") and str(memory.get("expires_at")) <= utcnow().isoformat()):
-                    warnings.append(f"memory is not active on {node.id}")
+                else:
+                    if memory.get("scope") == "project":
+                        attributed_projects.add(str(memory.get("scope_id")))
+                        if project_id and memory.get("scope_id") != project_id:
+                            errors.append(f"cross-project memory reference on {node.id}")
+                    elif memory.get("scope") == "task":
+                        if not task_id or memory.get("scope_id") != task_id:
+                            errors.append(f"cross-task memory reference on {node.id}")
+                    if data.get("revision") and int(data["revision"]) != int(memory["current_revision"]):
+                        warnings.append(f"memory revision changed on {node.id}")
+                    elif memory.get("state") in {"superseded", "expired", "archived", "rejected"} or (memory.get("expires_at") and str(memory.get("expires_at")) <= utcnow().isoformat()):
+                        warnings.append(f"memory is not active on {node.id}")
             elif node.type == "artifact":
                 artifact_id = str(data.get("artifact_id") or "")
                 if artifact_id:
@@ -267,6 +614,17 @@ class CanvasEngine:
                         found = self.store.conn.execute("SELECT id FROM artifacts WHERE id=?", (artifact_id,)).fetchone()
                     if not found:
                         (errors if raise_missing else warnings).append(f"missing artifact reference on {node.id}")
+        inferred_project_id: str | None = None
+        if project_id is None and task_id is None:
+            if len(attributed_projects) > 1:
+                errors.append(
+                    f"mixed-project sources detected ({', '.join(sorted(attributed_projects))}); split by project"
+                )
+            elif len(attributed_projects) == 1:
+                if has_unattributed_source:
+                    errors.append("unattributed sources exist in draft; claim project ownership or remove them before adding project sources")
+                else:
+                    inferred_project_id = next(iter(attributed_projects))
         for edge in graph.edges:
             if edge.source == edge.target:
                 errors.append(f"self edge is forbidden: {edge.source}")
@@ -317,8 +675,8 @@ class CanvasEngine:
                     stack.append(source)
         for node in graph.nodes:
             if node.type != "context" and node.id not in reachable:
-                errors.append(f"dangling node is not connected to an output: {node.id}")
-        return errors, warnings
+                warnings.append(f"dangling node is not connected to an output: {node.id}")
+        return errors, warnings, inferred_project_id
 
     def _upstream(self, graph: CanvasGraph, output_node_id: str) -> tuple[dict[str, Any], dict[str, list[Any]]]:
         nodes = {node.id: node for node in graph.nodes}
@@ -352,6 +710,8 @@ class CanvasEngine:
         start = source.get("start_offset")
         if not isinstance(start, int) or text[start:start + len(quote)] != quote:
             start = text.find(quote)
+            if start != text.rfind(quote):
+                return True
         if not quote or start < 0:
             return True
         return _intervals_overlap([(start, start + len(quote))], spans)
@@ -388,6 +748,10 @@ class CanvasEngine:
             end = len(full_text) if raw_end is None else int(raw_end)
             start = max(0, min(start, len(full_text)))
             end = max(start, min(end, len(full_text)))
+            # Only intrinsically textless events may contribute status without a span.
+            if full_text and start == end:
+                omitted.append({"node_id": node.id, "event_id": event["id"], "reason": "empty excerpt"})
+                continue
             if check_hash:
                 expected_hash = (info or {}).get("hash") or data.get("text_hash")
                 if expected_hash and expected_hash != sha_text(full_text[start:end]):
@@ -397,15 +761,24 @@ class CanvasEngine:
             resolved.append((event, start, end, start == 0 and end == len(full_text)))
         return resolved, invalid, omitted
 
-    def preview(self, canvas_id: str, revision: int, output_node_id: str) -> dict[str, Any]:
+    def resolve_output_sources(self, canvas_id: str, revision: int, output_node_id: str) -> dict[str, Any]:
+        """Resolve visible post-exclusion sources for a canvas output node.
+
+        Shared by context compression, memory extraction, and tag extraction so
+        excluded spans, stale memories, and cross-scope sources are filtered
+        identically before any downstream strategy reads material.
+        """
         canvas = self.get_canvas(canvas_id, revision)
         if not canvas:
             raise KeyError("canvas or revision not found")
-        task = self.store.get_task(canvas["task_id"])
-        if not task:
+        task = self.store.get_task(canvas["task_id"]) if canvas.get("task_id") else None
+        if canvas.get("task_id") and not task:
             raise KeyError("task not found")
+        project_id = canvas.get("project_id") or ((task or {}).get("project_id"))
         graph = CanvasGraph.model_validate(canvas["graph"])
+        nodes_by_id = {node.id: node for node in graph.nodes}
         upstream, incoming = self._upstream(graph, output_node_id)
+        output_node = nodes_by_id[output_node_id]
         direct_edges = incoming.get(output_node_id, [])
         edge_by_source = {edge.source: edge for edge in direct_edges}
 
@@ -471,6 +844,10 @@ class CanvasEngine:
         conflicts: list[dict[str, Any]] = []
         claims: list[dict[str, Any]] = []
         evidence: list[dict[str, Any]] = []
+        raw_events: list[dict[str, Any]] = []
+        notes: list[dict[str, Any]] = []
+        source_project_ids: list[str | None] = []
+        seen_session_projects: set[str] = set()
 
         # Expand every excluded node into underlying event spans / memory /
         # artifact ids first, so exclusion wins even when another included node
@@ -575,6 +952,37 @@ class CanvasEngine:
                                 (event, text, {"start_offset": fresh_start, "end_offset": fresh_end, "partial": partial})
                             )
                 pinned = bool(pinned_votes.get(node.id))
+                for event, text, meta in resolved:
+                    sid = str(event.get("session_id") or "")
+                    if sid and sid not in seen_session_projects:
+                        seen_session_projects.add(sid)
+                        source_project_ids.append((self.store.get_session(sid) or {}).get("project_id"))
+                    if meta.get("partial"):
+                        # Partial excerpts must never leak un-selected fields from the raw event payload.
+                        emitted_event = {
+                            **event,
+                            "content_text": text,
+                            "payload": {},
+                            "payload_json": "{}",
+                            "tool_name": None,
+                            "tool_call_id": None,
+                            "_node_id": node.id,
+                            "_start_offset": meta["start_offset"],
+                            "_end_offset": meta["end_offset"],
+                            "_partial": True,
+                            "_content_hash": sha_text(text),
+                        }
+                    else:
+                        emitted_event = {
+                            **event,
+                            "content_text": text,
+                            "_node_id": node.id,
+                            "_start_offset": meta["start_offset"],
+                            "_end_offset": meta["end_offset"],
+                            "_partial": False,
+                            "_content_hash": sha_text(text),
+                        }
+                    raw_events.append(emitted_event)
                 for group_index, group in enumerate(self._merge_event_ranges(resolved)):
                     group_events = [event for event, _text, _meta in group]
                     texts = [text for _event, text, _meta in group]
@@ -583,7 +991,7 @@ class CanvasEngine:
                     refs: list[str] = []
                     for event, text, meta in group:
                         refs.append(f"E{len(evidence)+1}")
-                        entry = {"ref": refs[-1], "type": "event", "item_id": item_id, "session_id": event.get("session_id"), "event_id": event["id"], "node_id": node.id, "quote": text[:500]}
+                        entry = {"ref": refs[-1], "type": "event", "item_id": item_id, "session_id": event.get("session_id"), "event_id": event["id"], "node_id": node.id, "quote": text[:500], "content_hash": sha_text(text)}
                         if meta.get("partial"):
                             entry["start_offset"] = meta["start_offset"]
                             entry["end_offset"] = meta["end_offset"]
@@ -611,18 +1019,24 @@ class CanvasEngine:
                     omitted.append({"node_id": node.id, "memory_id": memory_id, "reason": "excluded for this output"})
                     continue
                 memory = MemoryEngine(self.store).get_memory(memory_id)
-                revision = int(data.get("revision") or 1)
+                revision_num = int(data.get("revision") or 1)
                 if not memory:
                     invalid.append({"node_id": node.id, "reason": "memory missing"})
                     omitted.append({"node_id": node.id, "reason": "memory missing"})
                     continue
-                key = (memory["id"], revision)
+                if memory.get("scope") == "task" and memory.get("scope_id") != canvas.get("task_id"):
+                    invalid.append({"node_id": node.id, "memory_id": memory["id"], "reason": "task-private memory outside owning task"})
+                    omitted.append({"node_id": node.id, "memory_id": memory["id"], "reason": "task-private memory outside owning task"})
+                    continue
+                if memory.get("scope") == "project":
+                    source_project_ids.append(memory.get("scope_id"))
+                key = (memory["id"], revision_num)
                 if key in seen_memories:
                     omitted.append({"node_id": node.id, "memory_id": memory["id"], "reason": "duplicate memory merged"})
                     continue
                 seen_memories.add(key)
                 expired = bool(memory.get("expires_at") and str(memory.get("expires_at")) <= utcnow().isoformat())
-                active = memory["state"] == "confirmed" and not expired and not memory.get("conflicts") and revision == int(memory["current_revision"])
+                active = memory["state"] == "confirmed" and not expired and not memory.get("conflicts") and revision_num == int(memory["current_revision"])
                 if not active:
                     invalid.append({"node_id": node.id, "memory_id": memory["id"], "reason": "memory is stale, superseded or conflicted"})
                     omitted.append({"node_id": node.id, "memory_id": memory["id"], "reason": "memory is not currently valid"})
@@ -636,27 +1050,30 @@ class CanvasEngine:
                         pinned_conflicts.append(node.id)
                         warnings.append(f"pinned memory has no remaining evidence: {node.id}")
                     continue
-                item_id = f"{node.id}:memory:{memory['id']}:{revision}"
+                item_id = f"{node.id}:memory:{memory['id']}:{revision_num}"
                 item = {
                     "kind": "memory",
                     "item_id": item_id,
                     "node_id": node.id,
                     "memory_id": memory["id"],
-                    "memory_revision": revision,
+                    "memory_revision": revision_num,
                     "memory_kind": memory["kind"],
+                    "local_only": memory["scope"] == "global",
                     "text": memory["content"],
                     "evidence_refs": [f"E{len(evidence)+1}"],
                     "pinned": bool(pinned_votes.get(node.id)),
                 }
                 (fixed_items if item["pinned"] else normal_items).append(item)
-                evidence.append({"ref": item["evidence_refs"][0], "type": "memory", "item_id": item_id, "memory_id": memory["id"], "revision": revision, "node_id": node.id, "quote": memory["content"]})
+                evidence.append({"ref": item["evidence_refs"][0], "type": "memory", "item_id": item_id, "memory_id": memory["id"], "revision": revision_num, "node_id": node.id, "quote": memory["content"], "content_hash": sha_text(memory["content"])})
             elif node.type == "note":
                 text = str(data.get("text") or "").strip()
                 if text:
                     item_id = f"{node.id}:note"
-                    item = {"kind": "note", "item_id": item_id, "node_id": node.id, "text": text, "evidence_refs": [f"E{len(evidence)+1}"], "pinned": bool(pinned_votes.get(node.id))}
+                    ref = f"E{len(evidence)+1}"
+                    item = {"kind": "note", "item_id": item_id, "node_id": node.id, "text": text, "evidence_refs": [ref], "pinned": bool(pinned_votes.get(node.id))}
                     (fixed_items if item["pinned"] else normal_items).append(item)
-                    evidence.append({"ref": item["evidence_refs"][0], "type": "note", "item_id": item_id, "node_id": node.id, "quote": text[:500]})
+                    notes.append({"node_id": node.id, "text": text, "ref": ref, "content_hash": sha_text(text), "canvas_id": canvas_id, "canvas_revision": revision})
+                    evidence.append({"ref": ref, "type": "note", "item_id": item_id, "node_id": node.id, "canvas_id": canvas_id, "canvas_revision": revision, "role": "human", "quote": text[:500], "content_hash": sha_text(text)})
             elif node.type == "artifact":
                 artifact_id = str(data.get("artifact_id") or "")
                 if artifact_id and artifact_id in excluded_artifact_ids:
@@ -669,41 +1086,24 @@ class CanvasEngine:
                 (fixed_items if pinned else normal_items).append({"kind": "artifact", "item_id": item_id, "node_id": node.id, "text": str(label), "evidence_refs": [ref], "pinned": pinned})
                 evidence.append({"ref": ref, "type": "artifact", "item_id": item_id, "node_id": node.id, "artifact_id": data.get("artifact_id"), "quote": str(label)})
         ordered_items = [*fixed_items, *normal_items]
-        lines = [
-            f"# 上下文交接：{task.get('title')}",
-            "",
-            "## 目标",
-            "",
-            str(task.get("objective") or "继续当前任务"),
-            "",
-            f"任务 ID：`amh-task:{task['id']}`",
-            "",
-            "## 有效决定与约束",
-            "",
-        ]
-        important = [item for item in ordered_items if item.get("kind") in {"memory", "note"}]
-        lines.extend(f"- {item['text']}" for item in important or [{"text": "暂无"}])
-        lines.extend(["", "## 关键原文与进展", ""])
-        excerpt_items = [item for item in ordered_items if item.get("kind") == "excerpt"]
-        lines.extend(f"- {item['text']}" for item in excerpt_items or [{"text": "暂无"}])
-        artifact_items = [item for item in ordered_items if item.get("kind") == "artifact"]
-        if artifact_items:
-            lines.extend(["", "## 相关产物", ""])
-            lines.extend(f"- {item['text']}" for item in artifact_items)
-        lines.extend(["", "## 下一步", "", "根据上述约束继续执行，并在行动前核对冲突和失效来源。", ""])
-        text = "\n".join(lines)
         input_material = {
-            "task_id": task["id"],
+            "task_id": task["id"] if task else None,
+            "project_id": project_id,
             "canvas_id": canvas_id,
             "canvas_revision": revision,
             "output_node_id": output_node_id,
             "graph_hash": canvas["graph_hash"],
             "items": ordered_items,
         }
-        result = {
+        return {
+            "canvas": canvas,
             "task": task,
-            "text": text,
+            "project_id": project_id,
+            "output_node": output_node.model_dump(mode="json"),
             "items": ordered_items,
+            "raw_events": raw_events,
+            "notes": notes,
+            "source_project_ids": source_project_ids,
             "claims": claims,
             "evidence": evidence,
             "omitted": omitted,
@@ -720,7 +1120,50 @@ class CanvasEngine:
             "output_node_id": output_node_id,
             "canvas_revision": revision,
         }
-        return result
+
+    def preview(self, canvas_id: str, revision: int, output_node_id: str) -> dict[str, Any]:
+        resolved = self.resolve_output_sources(canvas_id, revision, output_node_id)
+        task = resolved["task"]
+        canvas = resolved["canvas"]
+        output_node = resolved["output_node"]
+        ordered_items = resolved["items"]
+        if task:
+            lines = [
+                f"# 上下文交接：{task.get('title')}",
+                "",
+                "## 目标",
+                "",
+                str(task.get("objective") or "继续当前任务"),
+                "",
+                f"任务 ID：`amh-task:{task['id']}`",
+                "",
+                "## 有效决定与约束",
+                "",
+            ]
+        else:
+            output_purpose = (output_node.get("data") or {}).get("purpose") or output_node.get("label") or "交接整理"
+            lines = [
+                f"# 上下文交接：{canvas.get('title') or '未命名画布'}",
+                "",
+                "## 输出目的",
+                "",
+                str(output_purpose),
+                "",
+                "## 有效决定与约束",
+                "",
+            ]
+        important = [item for item in ordered_items if item.get("kind") in {"memory", "note"}]
+        lines.extend(f"- {item['text']}" for item in important or [{"text": "暂无"}])
+        lines.extend(["", "## 关键原文与进展", ""])
+        excerpt_items = [item for item in ordered_items if item.get("kind") == "excerpt"]
+        lines.extend(f"- {item['text']}" for item in excerpt_items or [{"text": "暂无"}])
+        artifact_items = [item for item in ordered_items if item.get("kind") == "artifact"]
+        if artifact_items:
+            lines.extend(["", "## 相关产物", ""])
+            lines.extend(f"- {item['text']}" for item in artifact_items)
+        lines.extend(["", "## 下一步", "", "根据上述约束继续执行，并在行动前核对冲突和失效来源。", ""])
+        text = "\n".join(lines)
+        return {**resolved, "text": text}
 
     def _reference_survives(
         self,

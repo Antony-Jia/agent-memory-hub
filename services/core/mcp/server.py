@@ -12,7 +12,7 @@ from services.core.canvas_engine.engine import CanvasEngine, stable_hash
 from services.core.context_engine.engine import ContextEngine
 from services.core.context_engine.preview import ContextError, ContextPreviewService
 from services.core.database.store import SQLiteStore, resolve_db_path
-from services.core.llm.policy import remote_denial
+from services.core.llm.policy import remote_denial, remote_denial_for_scope
 from services.core.memory_engine.engine import MemoryEngine
 from services.core.report_engine.engine import ReportEngine
 
@@ -535,21 +535,39 @@ class MCPReadOnlyServer:
                 raise denied("NOT_FOUND: memory not found")
             return self._public_memory(memory)
         if method == "list_canvases":
-            self._check_task(params["task_id"])
+            task_id = params.get("task_id")
+            project_id = params.get("project_id")
+            if task_id:
+                task = self._check_task(task_id)
+                if project_id and task.get("project_id") != project_id:
+                    raise denied("NOT_FOUND: canvas scope mismatch")
+            elif project_id:
+                self._check_project(project_id)
+            else:
+                raise ValueError("INVALID_ARGUMENT: task_id or project_id is required")
             page = self.canvases.canvas_page(
-                params["task_id"], params.get("limit", 20), params.get("cursor"),
-                scope=self._scope_hash("list_canvases", params["task_id"]),
+                task_id=task_id,
+                project_id=project_id,
+                limit=params.get("limit", 20),
+                cursor=params.get("cursor"),
+                scope=self._scope_hash("list_canvases", task_id, project_id),
             )
             page["items"] = [
-                {key: row[key] for key in ("id", "title", "current_revision", "outputs")}
+                {key: row[key] for key in ("id", "title", "project_id", "task_id", "current_revision", "outputs")}
                 for row in page["items"]
+                if row.get("project_id") or row.get("task_id")
             ]
             return page
         if method == "get_canvas":
             canvas = self.canvases.get_canvas(params["canvas_id"], revision=params.get("revision"))
             if not canvas:
                 raise denied("NOT_FOUND: canvas not found")
-            self._check_task(canvas["task_id"])
+            if canvas.get("task_id"):
+                self._check_task(canvas["task_id"])
+            else:
+                if not canvas.get("project_id"):
+                    raise denied("NOT_FOUND: unattributed draft canvas is not accessible via MCP")
+                self._check_project(canvas["project_id"])
             graph = canvas.get("graph") or {}
             graph, dropped = self._filter_canvas_graph(graph)
             nodes = []
@@ -560,6 +578,7 @@ class MCPReadOnlyServer:
             return {
                 "id": canvas["id"],
                 "task_id": canvas["task_id"],
+                "project_id": canvas.get("project_id"),
                 "title": canvas["title"],
                 "revision": canvas["revision"],
                 "nodes": nodes,
@@ -569,15 +588,34 @@ class MCPReadOnlyServer:
                 "omitted_nodes": dropped,
             }
         if method == "preview_context":
-            task = self._check_task(params["task_id"])
             from packages.contracts.contexts import ContextPreviewRequest
 
+            task_id = params.get("task_id")
+            canvas_id = params.get("canvas_id")
             use_llm = bool(params.get("use_llm", False))
-            if use_llm and not self._remote_allowed_for_task(task):
-                raise PermissionError("REMOTE_DISABLED: remote compression is disabled for this MCP instance or project")
+            if task_id:
+                task = self._check_task(task_id)
+                if use_llm and not self._remote_allowed_for_task(task):
+                    raise PermissionError("REMOTE_DISABLED: remote compression is disabled for this MCP instance or project")
+            elif canvas_id:
+                canvas = self.canvases.get_canvas(str(canvas_id), revision=params.get("canvas_revision"))
+                if not canvas or not canvas.get("project_id"):
+                    raise denied("NOT_FOUND: canvas not found or not accessible via MCP")
+                self._check_project(canvas["project_id"])
+                if use_llm:
+                    denial = remote_denial_for_scope(
+                        self.store,
+                        canvas["project_id"],
+                        instance_allowed=self.policy.get("remote_allowed"),
+                        require_attributed_sources=True,
+                    )
+                    if denial:
+                        raise PermissionError(denial)
+            else:
+                raise ValueError("INVALID_ARGUMENT: task_id or canvas_id+canvas_revision+output_node_id is required")
             request = ContextPreviewRequest(
-                task_id=params["task_id"],
-                canvas_id=params.get("canvas_id"),
+                task_id=task_id,
+                canvas_id=canvas_id,
                 canvas_revision=params.get("canvas_revision"),
                 output_node_id=params.get("output_node_id"),
                 target_agent=params.get("target_agent"),
@@ -659,8 +697,15 @@ class MCPReadOnlyServer:
             handoff, warnings = self.store.latest_handoff(str(task_id), kind=params.get("kind"))
         if not handoff:
             raise denied("NOT_FOUND: handoff not found")
-        task = self.store.get_task(handoff["task_id"])
-        self._check_project((task or {}).get("project_id"))
+        if handoff.get("task_id"):
+            task = self.store.get_task(handoff["task_id"])
+            resolved_project_id = (task or {}).get("project_id")
+            self._check_project(resolved_project_id)
+        else:
+            resolved_project_id = handoff.get("project_id")
+            if not resolved_project_id:
+                raise denied("NOT_FOUND: unattributed handoff is not accessible via MCP")
+            self._check_project(resolved_project_id)
         if not self._handoff_sources_allowed(handoff):
             raise denied("NOT_FOUND: handoff sources are outside the configured MCP project scope")
         format = params.get("format", "markdown")
@@ -668,7 +713,7 @@ class MCPReadOnlyServer:
         if len(content) > MAX_RESPONSE_CHARS and params.get("text_offset") is None and params.get("cursor") is None:
             raise ValueError("RESPONSE_TOO_LARGE: use text_offset or cursor to page this handoff")
         content_hash = handoff.get("input", {}).get("content_hash") or hashlib.sha256(content.encode("utf-8")).hexdigest()
-        scope_hash = self._scope_hash("get_handoff", handoff["id"], (task or {}).get("project_id"))
+        scope_hash = self._scope_hash("get_handoff", handoff["id"], resolved_project_id)
         offset = 0
         expected_hash = params.get("content_hash")
         cursor = params.get("cursor")
@@ -833,8 +878,8 @@ def create_mcp_server(store: SQLiteStore) -> FastMCP:
         return service.call("get_memory", {"memory_id": memory_id, "revision": revision})
 
     @server.tool()
-    def list_canvases(task_id: str, limit: int = 20, cursor: str | None = None) -> dict[str, Any]:
-        return service.call("list_canvases", {"task_id": task_id, "limit": limit, "cursor": cursor})
+    def list_canvases(task_id: str | None = None, project_id: str | None = None, limit: int = 20, cursor: str | None = None) -> dict[str, Any]:
+        return service.call("list_canvases", {"task_id": task_id, "project_id": project_id, "limit": limit, "cursor": cursor})
 
     @server.tool()
     def get_canvas(canvas_id: str, revision: int | None = None, output_node_id: str | None = None) -> dict[str, Any]:
@@ -842,7 +887,7 @@ def create_mcp_server(store: SQLiteStore) -> FastMCP:
 
     @server.tool()
     def preview_context(
-        task_id: str,
+        task_id: str | None = None,
         canvas_id: str | None = None,
         canvas_revision: int | None = None,
         output_node_id: str | None = None,

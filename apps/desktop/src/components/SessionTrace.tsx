@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { api } from '../api/client'
 import { ProviderBadge } from './ProviderBadge'
 import { navigateTo } from '../navigation'
 import { queueCanvasItems, sha256Hex, utf16RangeToCodePointRange } from '../utils/canvasHandoff'
@@ -348,10 +349,26 @@ function filterSpan(span: Span, filter: Filter): boolean {
   return true
 }
 
-async function addEventToCanvas(event: any, range?: { start: number; end: number; slice: string }, taskId?: string) {
+interface CanvasTargetChoice {
+  target_mode: 'current' | 'new' | 'existing'
+  target_canvas_id?: string
+}
+
+async function addEventToCanvas(
+  event: any,
+  range?: { start: number; end: number; slice: string },
+  taskId?: string,
+  target?: CanvasTargetChoice,
+  projectId?: string,
+) {
   const sessionId = event?.session_id
   const eventId = event?.id
   if (!sessionId || !eventId) return
+  const targetMeta = {
+    target_mode: target?.target_mode ?? 'current',
+    target_canvas_id: target?.target_canvas_id,
+    project_id: projectId,
+  }
   if (range) {
     const slice = range.slice
     if (!slice.trim()) return
@@ -363,6 +380,7 @@ async function addEventToCanvas(event: any, range?: { start: number; end: number
       event_ids: [eventId],
       ranges: { [eventId]: { start: range.start, end: range.end, hash } },
       label: `选段：${slice.replace(/\s+/g, ' ').slice(0, 24)}`,
+      ...targetMeta,
     }])
   } else {
     queueCanvasItems([{
@@ -371,12 +389,13 @@ async function addEventToCanvas(event: any, range?: { start: number; end: number
       session_id: sessionId,
       event_ids: [eventId],
       label: `${typeLabels[event.event_type] ?? event.event_type ?? '事件'}`,
+      ...targetMeta,
     }])
   }
   navigateTo('Canvas')
 }
 
-function EventDetail({ event, highlight, taskId }: { event: any; highlight?: boolean; taskId?: string }) {
+function EventDetail({ event, highlight, taskId, canvasTarget, projectId }: { event: any; highlight?: boolean; taskId?: string; canvasTarget?: CanvasTargetChoice; projectId?: string }) {
   const content = String(event.content_text ?? '').trim()
   const contentRef = useRef<HTMLPreElement>(null)
   const mouseUpCleanupRef = useRef<(() => void) | null>(null)
@@ -423,7 +442,7 @@ function EventDetail({ event, highlight, taskId }: { event: any; highlight?: boo
         {event.model && <span>{event.model}</span>}
         <span>{formatTime(timeMs(event))}</span>
         {canAdd && (
-          <button className="secondary event-add-btn" onClick={() => void addEventToCanvas(event, undefined, taskId)}>加入画布</button>
+          <button className="secondary event-add-btn" onClick={() => void addEventToCanvas(event, undefined, taskId, canvasTarget, projectId)}>加入画布</button>
         )}
       </div>
       {content ? (
@@ -443,7 +462,7 @@ function EventDetail({ event, highlight, taskId }: { event: any; highlight?: boo
       {selection && canAdd && (
         <button
           className="secondary event-add-btn"
-          onClick={() => void addEventToCanvas(event, { start: selection.start, end: selection.end, slice: selection.slice }, taskId)}
+          onClick={() => void addEventToCanvas(event, { start: selection.start, end: selection.end, slice: selection.slice }, taskId, canvasTarget, projectId)}
         >
           选中片段加入画布（{selection.text.replace(/\s+/g, ' ').slice(0, 30)}…）
         </button>
@@ -456,7 +475,7 @@ function EventDetail({ event, highlight, taskId }: { event: any; highlight?: boo
   )
 }
 
-function SpanRow({ span, scale, highlightIds, taskId }: { span: Span; scale: TimelineScale; highlightIds?: Set<string>; taskId?: string }) {
+function SpanRow({ span, scale, highlightIds, taskId, canvasTarget, projectId }: { span: Span; scale: TimelineScale; highlightIds?: Set<string>; taskId?: string; canvasTarget?: CanvasTargetChoice; projectId?: string }) {
   const [expanded, setExpanded] = useState(false)
   const rowRef = useRef<HTMLDivElement>(null)
   const highlighted = Boolean(highlightIds?.has(String(span.event.id ?? '')) || span.children.some((child) => highlightIds?.has(String(child.id ?? ''))))
@@ -509,10 +528,10 @@ function SpanRow({ span, scale, highlightIds, taskId }: { span: Span; scale: Tim
       )}
       {expanded && (
         <div className="span-expanded">
-          <EventDetail event={span.event} highlight={highlightIds?.has(String(span.event.id ?? ''))} taskId={taskId} />
+          <EventDetail event={span.event} highlight={highlightIds?.has(String(span.event.id ?? ''))} taskId={taskId} canvasTarget={canvasTarget} projectId={projectId} />
           {span.children.length > 0 && (
             <div className="child-events">
-              {span.children.map((child) => <EventDetail key={child.id} event={child} highlight={highlightIds?.has(String(child.id ?? ''))} taskId={taskId} />)}
+              {span.children.map((child) => <EventDetail key={child.id} event={child} highlight={highlightIds?.has(String(child.id ?? ''))} taskId={taskId} canvasTarget={canvasTarget} projectId={projectId} />)}
             </div>
           )}
         </div>
@@ -535,6 +554,20 @@ export function SessionTrace({ session, events, usage, highlightEventIds, taskId
   const [query, setQuery] = useState('')
   const [limit, setLimit] = useState(200)
   const [compactTimeline, setCompactTimeline] = useState(true)
+  const [targetMode, setTargetMode] = useState<'current' | 'new' | 'existing'>('current')
+  const [targetCanvasId, setTargetCanvasId] = useState('')
+  const [recentCanvases, setRecentCanvases] = useState<any[]>([])
+
+  useEffect(() => {
+    api.canvasesPage({ project_id: session?.project_id || undefined, limit: 20 })
+      .then((res) => setRecentCanvases(res?.items ?? []))
+      .catch(() => setRecentCanvases([]))
+  }, [session?.project_id])
+
+  const canvasTarget: CanvasTargetChoice = useMemo(
+    () => ({ target_mode: targetMode, target_canvas_id: targetMode === 'existing' ? targetCanvasId || undefined : undefined }),
+    [targetMode, targetCanvasId],
+  )
   const spans = useMemo(() => buildSpans(events ?? []), [events])
   const filtered = useMemo(
     () => spans.filter((span) => filterSpan(span, filter) && matchesQuery(span, query)),
@@ -558,11 +591,18 @@ export function SessionTrace({ session, events, usage, highlightEventIds, taskId
 
   function addSessionToCanvas() {
     if (!session?.id) return
+    if (targetMode === 'existing' && !targetCanvasId) {
+      alert('请先选择目标画布')
+      return
+    }
     queueCanvasItems([{
       kind: 'session',
       task_id: taskId || session?.task_ids?.[0],
+      project_id: session?.project_id || undefined,
       session_id: session.id,
       label: session.title || session.id,
+      target_mode: targetMode,
+      target_canvas_id: targetMode === 'existing' ? targetCanvasId : undefined,
     }])
     navigateTo('Canvas')
   }
@@ -581,7 +621,22 @@ export function SessionTrace({ session, events, usage, highlightEventIds, taskId
         </div>
         <div className="session-hero-side">
           <div className={`session-status status-${session?.status ?? 'unknown'}`}>{session?.status ?? 'unknown'}</div>
-          {session?.id && <button className="secondary" onClick={addSessionToCanvas}>整个会话加入画布</button>}
+          {session?.id && (
+            <div className="toolbar">
+              <select value={targetMode} onChange={(event) => setTargetMode(event.target.value as 'current' | 'new' | 'existing')} title="选择加入目标画布">
+                <option value="current">加入当前画布</option>
+                <option value="new">加入新建画布</option>
+                <option value="existing">加入已有画布</option>
+              </select>
+              {targetMode === 'existing' && (
+                <select value={targetCanvasId} onChange={(event) => setTargetCanvasId(event.target.value)}>
+                  <option value="">选择已有画布…</option>
+                  {recentCanvases.map((c) => <option key={c.id} value={c.id}>{c.title} · r{c.current_revision}</option>)}
+                </select>
+              )}
+              <button className="secondary" onClick={addSessionToCanvas}>整个会话加入画布</button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -618,7 +673,7 @@ export function SessionTrace({ session, events, usage, highlightEventIds, taskId
         <span>耗时</span>
       </div>
       <div className="trace-list">
-        {visible.map((span) => <SpanRow key={span.key} span={span} scale={timelineScale} highlightIds={highlightIds} taskId={taskId || session?.task_ids?.[0]} />)}
+        {visible.map((span) => <SpanRow key={span.key} span={span} scale={timelineScale} highlightIds={highlightIds} taskId={taskId || session?.task_ids?.[0]} canvasTarget={canvasTarget} projectId={session?.project_id || undefined} />)}
         {!visible.length && <div className="empty">当前过滤条件下没有可显示的 span。</div>}
       </div>
       {filtered.length > visible.length && (

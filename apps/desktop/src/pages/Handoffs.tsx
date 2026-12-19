@@ -81,8 +81,8 @@ export function Handoffs() {
         <button className="secondary" onClick={refresh}>筛选</button>
       </div>
       <div className="card filter-panel compare-panel">
-        <select value={compareA} onChange={(event) => setCompareA(event.target.value)}><option value="">快照 A</option>{items.map((item) => <option key={item.id} value={item.id}>{item.created_at} / {item.content_json?.task?.title}</option>)}</select>
-        <select value={compareB} onChange={(event) => setCompareB(event.target.value)}><option value="">快照 B</option>{items.map((item) => <option key={item.id} value={item.id}>{item.created_at} / {item.content_json?.task?.title}</option>)}</select>
+        <select value={compareA} onChange={(event) => setCompareA(event.target.value)}><option value="">快照 A</option>{items.map((item) => <option key={item.id} value={item.id}>{item.created_at} / {item.content_json?.task?.title || item.content_json?.canvas?.title || '独立画布快照'}</option>)}</select>
+        <select value={compareB} onChange={(event) => setCompareB(event.target.value)}><option value="">快照 B</option>{items.map((item) => <option key={item.id} value={item.id}>{item.created_at} / {item.content_json?.task?.title || item.content_json?.canvas?.title || '独立画布快照'}</option>)}</select>
         <button className="secondary" onClick={compare}>对比快照</button>
       </div>
       {diff && (
@@ -115,8 +115,8 @@ export function Handoffs() {
               <button className={`row clickable handoff-list-row provider-row ${providerClass(provider, 'provider-row')} ${selected?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => { setSelected(item); setExports(undefined) }}>
                 <ProviderBadge value={provider} />
                 <div className="row-main">
-                  <strong>{item.content_json?.task?.title || '未命名交接快照'}</strong>
-                  <span className="row-subtitle">{item.kind || 'legacy'} · v{item.package_version || 1} · {item.target_agent ? `目标：${item.target_agent}` : '未指定目标 Agent'}</span>
+                  <strong>{item.content_json?.task?.title || item.content_json?.canvas?.title || '独立画布快照'}</strong>
+                  <span className="row-subtitle">{item.kind || 'legacy'} · {item.task_id ? '任务' : '独立画布'} · v{item.package_version || 1} · {item.target_agent ? `目标：${item.target_agent}` : '未指定目标 Agent'}</span>
                 </div>
                 <span className="row-meta">{formatDateTime(item.created_at)}</span>
               </button>
@@ -139,6 +139,19 @@ export function Handoffs() {
                   <button className="secondary" onClick={() => navigator.clipboard.writeText(session.resume_command)}>复制命令</button>
                 </div>
               ))}
+              {(selected.content_json?.attempts ?? []).length > 0 && (
+                <section>
+                  <h3>操作与失败过程（{selected.content_json.attempts.length}）</h3>
+                  {selected.content_json.attempts.map((attempt: any, idx: number) => (
+                    <div className="row" key={idx}>
+                      <div className="row-main">
+                        <strong>[{attempt.outcome}] {attempt.action}{attempt.count > 1 ? ` ×${attempt.count}` : ''}</strong>
+                        <span className="row-subtitle">{attempt.observed}{attempt.avoid_if ? ` · 避坑：${attempt.avoid_if}` : ''}</span>
+                      </div>
+                    </div>
+                  ))}
+                </section>
+              )}
               <pre className="markdown handoff-markdown">{selected.content_markdown}</pre>
             </>
           )}

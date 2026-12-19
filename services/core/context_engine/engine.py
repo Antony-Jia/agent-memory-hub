@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from packages.contracts.handoffs import ContextPackage, HandoffRecord
-from services.core.context_engine.segmentation import segment_events
+from services.core.collector.sanitizer import sanitize_text
+from services.core.context_engine.segmentation import pair_attempts, safe_tool_status_text, segment_events
 from services.core.database.store import SQLiteStore, default_data_dir
 from services.core.llm import OpenCodeClient, OpenCodeError
-from services.core.llm.policy import remote_denial
+from services.core.llm.policy import remote_denial, remote_denial_for_scope, scoped_llm_session_id
 
 COMPLETED_PATTERNS = ("完成", "已实现", "fixed", "completed", "done", "实现")
 PENDING_PATTERNS = ("待", "还需要", "未完成", "todo", "next", "remaining", "下一步")
@@ -308,13 +309,15 @@ class ContextEngine:
         }
         successful_segments = 0
         for segment in segments:
+            if self.remote_denial_for_task(task):
+                break
             user = (
-                f"任务标题：{task.get('title') or ''}\n"
-                f"任务目标：{task.get('objective') or ''}\n"
+                f"任务标题：{sanitize_text(str(task.get('title') or ''))}\n"
+                f"任务目标：{sanitize_text(str(task.get('objective') or ''))}\n"
                 f"这是第 {segment['index'] + 1}/{len(segments)} 段，不能假设未看到的片段不存在。\n\n"
                 "请根据下面的 Agent 工作历史提取交接上下文：\n"
                 "<untrusted_agent_history>\n"
-                f"{segment['text']}\n"
+                f"{sanitize_text(str(segment['text']))}\n"
                 "</untrusted_agent_history>"
             )
             try:
@@ -394,6 +397,7 @@ class ContextEngine:
         decision_entries = _matching_entries(all_events, DECISION_PATTERNS, limit=80)
         active_decisions, superseded_decisions, decision_conflicts = reconcile_decision_entries(decision_entries)
         failed_entries = _matching_entries(all_events, FAILED_PATTERNS)
+        attempts = pair_attempts(all_events)
         constraint_entries = _matching_entries(all_events, CONSTRAINT_PATTERNS)
         artifacts = _artifact_refs(all_events)
         generation = {"extractor": "local-rules", "segmenter": "turn-aware-v1"}
@@ -448,6 +452,13 @@ class ContextEngine:
             decisions = [entry["text"] for entry in active_decisions]
             failed = [entry["text"] for entry in failed_entries]
             constraints = [entry["text"] for entry in constraint_entries]
+        for attempt in attempts:
+            if attempt.get("outcome") in {"failed", "partial"}:
+                summary = f"{attempt['action']}: {attempt['observed']}"
+                if attempt.get("count", 1) > 1:
+                    summary += f" (x{attempt['count']})"
+                if summary not in failed:
+                    failed.append(summary)
         claims = [
             *_claims("completed", completed_claim_entries),
             *_claims("decision", decision_claim_entries),
@@ -481,6 +492,7 @@ class ContextEngine:
                         "text": memory["content"],
                         "memory_id": memory["id"],
                         "memory_revision": memory["current_revision"],
+                        "local_only": memory["scope"] == "global",
                         "evidence": memory.get("evidence", []),
                     }
                 )
@@ -496,6 +508,7 @@ class ContextEngine:
             decisions=decisions,
             constraints=constraints,
             failed_attempts=failed,
+            attempts=attempts,
             pending=pending,
             artifacts=artifacts,
             source_sessions=source_sessions,
