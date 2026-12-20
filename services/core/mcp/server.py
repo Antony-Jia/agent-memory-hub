@@ -555,7 +555,7 @@ class MCPReadOnlyServer:
             page["items"] = [
                 {key: row[key] for key in ("id", "title", "project_id", "task_id", "current_revision", "outputs")}
                 for row in page["items"]
-                if row.get("project_id") or row.get("task_id")
+                if row.get("project_id") or (task_id and row.get("task_id") == task_id)
             ]
             return page
         if method == "get_canvas":
@@ -563,7 +563,11 @@ class MCPReadOnlyServer:
             if not canvas:
                 raise denied("NOT_FOUND: canvas not found")
             if canvas.get("task_id"):
-                self._check_task(canvas["task_id"])
+                task = self._check_task(canvas["task_id"])
+                if canvas.get("project_id"):
+                    self._check_project(canvas["project_id"])
+                elif task.get("project_id"):
+                    self._check_project(task["project_id"])
             else:
                 if not canvas.get("project_id"):
                     raise denied("NOT_FOUND: unattributed draft canvas is not accessible via MCP")
@@ -595,6 +599,13 @@ class MCPReadOnlyServer:
             use_llm = bool(params.get("use_llm", False))
             if task_id:
                 task = self._check_task(task_id)
+                if canvas_id:
+                    canvas = self.canvases.get_canvas(str(canvas_id), revision=params.get("canvas_revision"))
+                    if not canvas:
+                        raise denied("NOT_FOUND: canvas not found")
+                    resolved_pid = canvas.get("project_id") or task.get("project_id")
+                    if resolved_pid:
+                        self._check_project(resolved_pid)
                 if use_llm and not self._remote_allowed_for_task(task):
                     raise PermissionError("REMOTE_DISABLED: remote compression is disabled for this MCP instance or project")
             elif canvas_id:
@@ -602,11 +613,20 @@ class MCPReadOnlyServer:
                 if not canvas or not canvas.get("project_id"):
                     raise denied("NOT_FOUND: canvas not found or not accessible via MCP")
                 self._check_project(canvas["project_id"])
+                source_project_ids: list[str | None] = []
+                if params.get("canvas_revision") is not None and params.get("output_node_id"):
+                    resolved = self.canvases.resolve_output_sources(
+                        str(canvas_id), int(params["canvas_revision"]), str(params["output_node_id"])
+                    )
+                    source_project_ids = list(resolved.get("source_project_ids") or [])
+                    if any(pid is None or pid != canvas["project_id"] for pid in source_project_ids):
+                        raise denied("NOT_FOUND: canvas contains sources outside the authorized project")
                 if use_llm:
                     denial = remote_denial_for_scope(
                         self.store,
                         canvas["project_id"],
                         instance_allowed=self.policy.get("remote_allowed"),
+                        source_project_ids=source_project_ids,
                         require_attributed_sources=True,
                     )
                     if denial:

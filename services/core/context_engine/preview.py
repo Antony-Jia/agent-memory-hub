@@ -479,7 +479,7 @@ class ContextPreviewService:
                     compression_stats["remote_revoked"] = True
                     compression_stats["llm_failures"] += 1
                     warning_lines.append("- [警告] REMOTE_DISABLED: 远程授权在压缩过程中被撤销，已立即停止后续远程请求并回退本地")
-            if not compressed_line and original_text and line_allowance > 8:
+            if not compressed_line and original_text and line_allowance > 8 and item.get("kind") not in {"failure", "constraint"}:
                 suffix = "…[已压缩]"
                 lo, hi = 0, len(original_text)
                 best = ""

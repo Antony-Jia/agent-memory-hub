@@ -11,10 +11,10 @@ from typing import Any
 
 from packages.contracts.handoffs import ContextPackage, HandoffRecord
 from services.core.collector.sanitizer import sanitize_text
-from services.core.context_engine.segmentation import pair_attempts, safe_tool_status_text, segment_events
+from services.core.context_engine.segmentation import pair_attempts, segment_events
 from services.core.database.store import SQLiteStore, default_data_dir
 from services.core.llm import OpenCodeClient, OpenCodeError
-from services.core.llm.policy import remote_denial, remote_denial_for_scope, scoped_llm_session_id
+from services.core.llm.policy import remote_denial, scoped_llm_session_id
 
 COMPLETED_PATTERNS = ("完成", "已实现", "fixed", "completed", "done", "实现")
 PENDING_PATTERNS = ("待", "还需要", "未完成", "todo", "next", "remaining", "下一步")
@@ -324,7 +324,7 @@ class ContextEngine:
                 result = self.llm.complete_json(
                     system=system,
                     user=user,
-                    session_id=f"amh-task-{task_id}",
+                    session_id=scoped_llm_session_id(task.get("project_id"), f"task:{task_id}", "context"),
                     temperature=0.1,
                     max_tokens=1600,
                 )
@@ -459,6 +459,9 @@ class ContextEngine:
                     summary += f" (x{attempt['count']})"
                 if summary not in failed:
                     failed.append(summary)
+                ev_refs = list((attempt.get("evidence") or {}).get("observed") or [])
+                if ev_refs and not any(entry["text"] == summary for entry in failed_claim_entries):
+                    failed_claim_entries.append({"text": summary, "event_ids": ev_refs})
         claims = [
             *_claims("completed", completed_claim_entries),
             *_claims("decision", decision_claim_entries),

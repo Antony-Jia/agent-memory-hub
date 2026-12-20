@@ -351,19 +351,37 @@ class CanvasEngine:
                     })
             elif node.type == "session":
                 session = self.store.get_session(str(data.get("session_id") or ""))
-                if session and target_project_id and session.get("project_id") and session.get("project_id") != target_project_id:
-                    invalid_refs.append({
-                        "node_id": node.id,
-                        "type": "session",
-                        "ref_id": str(data.get("session_id") or ""),
-                        "reason": "cross-project session reference",
-                    })
+                if session and target_project_id:
+                    sess_pid = session.get("project_id")
+                    if not sess_pid:
+                        invalid_refs.append({
+                            "node_id": node.id,
+                            "type": "session",
+                            "ref_id": str(data.get("session_id") or ""),
+                            "reason": "unattributed session must be claimed or removed before project association",
+                        })
+                    elif sess_pid != target_project_id:
+                        invalid_refs.append({
+                            "node_id": node.id,
+                            "type": "session",
+                            "ref_id": str(data.get("session_id") or ""),
+                            "reason": "cross-project session reference",
+                        })
             elif node.type == "excerpt":
                 for event_id in data.get("event_ids") or []:
                     event = self.store.get_event(str(event_id))
                     if event and target_project_id:
                         session = self.store.get_session(str(event.get("session_id") or "")) or {}
-                        if session.get("project_id") and session.get("project_id") != target_project_id:
+                        sess_pid = session.get("project_id")
+                        if not sess_pid:
+                            invalid_refs.append({
+                                "node_id": node.id,
+                                "type": "excerpt",
+                                "ref_id": str(event_id),
+                                "reason": "unattributed excerpt must be claimed or removed before project association",
+                            })
+                            break
+                        if sess_pid != target_project_id:
                             invalid_refs.append({
                                 "node_id": node.id,
                                 "type": "excerpt",
@@ -379,25 +397,37 @@ class CanvasEngine:
             raise CanvasError("INVALID_ARGUMENT", "exactly one of task_id, create_task, or detach must be specified")
         operation = f"canvas-associate:{canvas_id}"
         input_hash = stable_hash(request.model_dump(mode="json", exclude={"request_id"}))
-        if request.request_id:
-            existing = self.store.get_request_key(operation, request.request_id)
-            if existing:
-                if existing["input_hash"] != input_hash:
-                    raise CanvasError("REVISION_CONFLICT", "request_id was already used with different input")
-                if existing.get("result_id"):
-                    try:
-                        saved = json.loads(str(existing["result_id"]))
-                        canvas_out = self.get_canvas(canvas_id, saved.get("revision"))
-                        if canvas_out:
-                            return {"canvas": canvas_out, "task_id": saved.get("task_id"), "removed_node_ids": saved.get("removed_node_ids", [])}
-                    except (ValueError, TypeError):
-                        pass
+        replay_payload: dict[str, Any] | None = None
 
         with self.store._lock:
             if self.store.conn.in_transaction:
                 self.store.conn.commit()
             self.store.conn.execute("BEGIN IMMEDIATE")
             try:
+                if request.request_id:
+                    existing_row = self.store.conn.execute(
+                        "SELECT input_hash, result_id FROM request_keys WHERE operation=? AND request_id=?",
+                        (operation, request.request_id),
+                    ).fetchone()
+                    if existing_row:
+                        if existing_row["input_hash"] != input_hash:
+                            raise CanvasError("REVISION_CONFLICT", "request_id was already used with different input")
+                        if existing_row["result_id"]:
+                            try:
+                                replay_payload = json.loads(str(existing_row["result_id"]))
+                            except (ValueError, TypeError):
+                                replay_payload = None
+                        self.store.conn.execute("ROLLBACK")
+                        if replay_payload is not None:
+                            canvas_out = self.get_canvas(canvas_id, replay_payload.get("revision"))
+                            if canvas_out:
+                                return {
+                                    "canvas": canvas_out,
+                                    "task_id": replay_payload.get("task_id"),
+                                    "created_task_id": replay_payload.get("created_task_id"),
+                                    "removed_node_ids": replay_payload.get("removed_node_ids", []),
+                                }
+                        self.store.conn.execute("BEGIN IMMEDIATE")
                 row = self.store.conn.execute("SELECT * FROM canvases WHERE id=?", (canvas_id,)).fetchone()
                 if not row:
                     raise KeyError("canvas not found")
@@ -440,8 +470,14 @@ class CanvasEngine:
                         sess = self.store.get_session(sid)
                         if not sess:
                             raise CanvasError("INVALID_ARGUMENT", f"session not found: {sid}")
-                        if ct_project_id and sess.get("project_id") and sess.get("project_id") != ct_project_id:
-                            raise CanvasError("INVALID_ARGUMENT", f"cross-project session cannot be linked to new task: {sid}")
+                        sess_pid = sess.get("project_id")
+                        if ct_project_id:
+                            if not sess_pid:
+                                raise CanvasError("INVALID_ARGUMENT", f"unattributed session cannot be linked to project task: {sid}")
+                            if sess_pid != ct_project_id:
+                                raise CanvasError("INVALID_ARGUMENT", f"cross-project session cannot be linked to new task: {sid}")
+                        elif sess_pid:
+                            raise CanvasError("INVALID_ARGUMENT", f"project-attributed session cannot be linked to unattributed task: {sid}")
                     target_project_id = ct_project_id
                     # Validate invalid refs BEFORE creating task
                     invalid_refs = self._invalid_refs_for_target(
@@ -509,7 +545,12 @@ class CanvasEngine:
                         operation,
                         request.request_id,
                         input_hash,
-                        json.dumps({"revision": new_revision, "task_id": target_task_id, "removed_node_ids": removed_node_ids}),
+                        json.dumps({
+                            "revision": new_revision,
+                            "task_id": target_task_id,
+                            "created_task_id": created_task_id,
+                            "removed_node_ids": removed_node_ids,
+                        }),
                     )
                 self.store.conn.execute("COMMIT")
             except BaseException:
@@ -570,7 +611,9 @@ class CanvasEngine:
                         attributed_projects.add(str(sess_pid))
                     else:
                         has_unattributed_source = True
-                    if project_id and sess_pid and sess_pid != project_id:
+                    if project_id and not sess_pid:
+                        errors.append(f"unattributed session reference on {node.id}; claim project ownership or remove it")
+                    elif project_id and sess_pid and sess_pid != project_id:
                         errors.append(f"cross-project session reference on {node.id}")
             elif node.type == "excerpt":
                 for event_id in data.get("event_ids") or []:
@@ -584,7 +627,9 @@ class CanvasEngine:
                             attributed_projects.add(str(sess_pid))
                         else:
                             has_unattributed_source = True
-                        if project_id and sess_pid and sess_pid != project_id:
+                        if project_id and not sess_pid:
+                            errors.append(f"unattributed event reference on {node.id}; claim project ownership or remove it")
+                        elif project_id and sess_pid and sess_pid != project_id:
                             errors.append(f"cross-project event reference on {node.id}")
             elif node.type == "memory":
                 memory_id = str(data.get("memory_id") or "")
@@ -626,6 +671,8 @@ class CanvasEngine:
                     errors.append("unattributed sources exist in draft; claim project ownership or remove them before adding project sources")
                 else:
                     inferred_project_id = next(iter(attributed_projects))
+        elif project_id is None and task_id is not None and attributed_projects:
+            errors.append("unattributed legacy task canvas cannot reference project-attributed sources")
         for edge in graph.edges:
             if edge.source == edge.target:
                 errors.append(f"self edge is forbidden: {edge.source}")

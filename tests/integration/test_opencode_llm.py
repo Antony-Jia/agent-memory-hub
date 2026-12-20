@@ -96,7 +96,10 @@ def test_context_engine_uses_opencode_sections(tmp_path, monkeypatch):
     assert package.pending == ["模型总结：完成 SQL 枚举识别"]
     assert package.recommended_next_action == "先实现并验证 SQL 枚举识别。"
     assert package.generation["extractor"] == "opencode"
-    assert llm.calls[0]["session_id"] == f"amh-task-{task_id}"
+    from services.core.llm.policy import scoped_llm_session_id
+
+    task_row = store.get_task(task_id) or {}
+    assert llm.calls[0]["session_id"] == scoped_llm_session_id(task_row.get("project_id"), f"task:{task_id}", "context")
     store.close()
 
 

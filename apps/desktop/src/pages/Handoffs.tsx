@@ -32,20 +32,28 @@ export function Handoffs() {
   const [compareB, setCompareB] = useState('')
   const [diff, setDiff] = useState('')
   const [exports, setExports] = useState<any>()
+  const [projects, setProjects] = useState<any[]>([])
+  const [projectId, setProjectId] = useState('')
   const [tasks, setTasks] = useState<any[]>([])
   const [taskId, setTaskId] = useState('')
   const [kind, setKind] = useState('')
   const [outputNodeId, setOutputNodeId] = useState('')
   const [comparison, setComparison] = useState<any>()
   async function refresh() {
-    const rows = await api.handoffs({ task_id: taskId || undefined, kind: kind || undefined, output_node_id: outputNodeId || undefined })
+    const rows = await api.handoffs({
+      project_id: projectId || undefined,
+      task_id: taskId || undefined,
+      kind: kind || undefined,
+      output_node_id: outputNodeId || undefined,
+    })
     setItems(rows)
   }
   useEffect(() => {
+    api.projects().then(setProjects).catch(console.error)
     api.tasks().then(setTasks).catch(console.error)
     refresh().catch(console.error)
   }, [])
-  useEffect(() => { refresh().catch(console.error) }, [taskId, kind])
+  useEffect(() => { refresh().catch(console.error) }, [projectId, taskId, kind])
   async function copyPrompt(id: string) {
     const text = await api.handoffPrompt(id)
     await navigator.clipboard.writeText(text)
@@ -68,6 +76,10 @@ export function Handoffs() {
         subtitle="查看、复制、导出和对比上下文快照，让任务可以跨 Agent 延续。"
       />
       <div className="card filter-panel">
+        <select value={projectId} onChange={(event) => setProjectId(event.target.value)}>
+          <option value="">全部项目</option>
+          {projects.map((p) => <option key={p.id} value={p.id}>{p.name || p.id}</option>)}
+        </select>
         <select value={taskId} onChange={(event) => setTaskId(event.target.value)}>
           <option value="">全部任务</option>
           {tasks.map((task) => <option key={task.id} value={task.id}>{task.title}</option>)}

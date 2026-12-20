@@ -315,6 +315,12 @@ class SQLiteStore:
                         after = self._table_count(table)
                         if after != before:
                             raise RuntimeError(f"migration {version} changed row count of {table}: {before} -> {after}")
+                fk_issues = self.conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_issues:
+                    raise RuntimeError(f"migration {version} failed foreign_key_check: {len(fk_issues)} violations")
+                qc = self.conn.execute("PRAGMA quick_check").fetchone()
+                if not qc or qc[0] != "ok":
+                    raise RuntimeError(f"migration {version} failed quick_check: {qc[0] if qc else 'no result'}")
                 self.conn.execute("INSERT INTO schema_migrations(version) VALUES (?)", (version,))
                 self.conn.execute("COMMIT")
             except BaseException:
@@ -323,12 +329,6 @@ class SQLiteStore:
                 raise
             finally:
                 self.conn.execute("PRAGMA foreign_keys=ON")
-            fk_issues = self.conn.execute("PRAGMA foreign_key_check").fetchall()
-            if fk_issues:
-                raise RuntimeError(f"migration {version} failed foreign_key_check: {len(fk_issues)} violations")
-            qc = self.conn.execute("PRAGMA quick_check").fetchone()
-            if not qc or qc[0] != "ok":
-                raise RuntimeError(f"migration {version} failed quick_check: {qc[0] if qc else 'no result'}")
 
     @staticmethod
     def _sql_statements(sql: str) -> list[str]:

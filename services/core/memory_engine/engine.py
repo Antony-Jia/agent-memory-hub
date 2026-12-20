@@ -413,6 +413,9 @@ class MemoryEngine:
             self._insert_evidence(memory_id, 1, evidence or [])
             self._index_memory(memory_id, 1, subject, content)
             self._detect_conflicts(memory_id)
+        from services.core.tag_engine.service import TagService
+
+        TagService(self.store).index_object("memory", memory_id)
         return self.get_memory(memory_id) or {"id": memory_id}
 
     def _detect_conflicts(self, memory_id: str) -> None:
@@ -550,7 +553,15 @@ class MemoryEngine:
                     (scope, scope_id, kind, subject, expires_at, now, memory_id),
                 )
                 self._index_memory(memory_id, int(memory["current_revision"]), subject, content)
-        return self.get_memory(memory_id) or {}
+        updated = self.get_memory(memory_id) or {}
+        if updated:
+            from services.core.tag_engine.service import TagService
+
+            tag_svc = TagService(self.store)
+            if int(updated["current_revision"]) != int(memory["current_revision"]):
+                tag_svc.mark_stale_model_bindings("memory", memory_id, str(updated["current_revision"]))
+            tag_svc.index_object("memory", memory_id)
+        return updated
 
     def review_memory(
         self,
@@ -625,6 +636,13 @@ class MemoryEngine:
             self._sync_memory_objects_fts(memory_id)
             for old_id in related_ids:
                 self._sync_memory_objects_fts(old_id)
+        from services.core.tag_engine.service import TagService
+
+        tag_svc = TagService(self.store)
+        tag_svc.index_object("memory", memory_id)
+        if action == "supersede":
+            for old_id in related_ids:
+                tag_svc.index_object("memory", old_id)
         return self.get_memory(memory_id) or {}
 
     def _is_effective_row(self, row: dict[str, Any], now_iso: str) -> bool:
@@ -1177,7 +1195,7 @@ class MemoryEngine:
                 "actor": "human",
                 "timestamp": canvas.get("updated_at") or utcnow().isoformat(),
                 "sequence_no": 100000 + idx,
-                "content_text": note["text"],
+                "content_text": sanitize_text(str(note["text"])),
                 "_canvas_note": True,
                 "_canvas_id": canvas_id,
                 "_canvas_revision": canvas_revision,
@@ -1227,6 +1245,12 @@ class MemoryEngine:
                     request.selection_hash and request.selection_hash != cached.get("selection_hash")
                 ):
                     raise MemorySelectionError("REVISION_CONFLICT", "canvas revision changed after estimate")
+                current_serializable = {k: v for k, v in manifest.items() if k != "_events"}
+                current_sel_hash = hashlib.sha256(
+                    json.dumps({"canvas": current_serializable, "mode": request.mode}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                if current_sel_hash != cached.get("selection_hash"):
+                    raise MemorySelectionError("SOURCE_CHANGED", "canvas sources changed after estimate; please re-preview")
             elif request.mode == "remote" and require_confirmed_remote:
                 raise MemorySelectionError(
                     "SELECTION_PREVIEW_REQUIRED",
@@ -1336,6 +1360,7 @@ class MemoryEngine:
             return {
                 "task_id": manifest.get("task_id"),
                 "project_id": manifest.get("project_id"),
+                "source_project_ids": list(manifest.get("source_project_ids") or []),
                 "canvas_id": request.canvas_id,
                 "canvas_revision": request.canvas_revision,
                 "output_node_id": request.output_node_id,
@@ -1697,6 +1722,8 @@ class MemoryEngine:
                                 try:
                                     extracted, invalid_count = _call_remote()
                                 except Exception:
+                                    if (max_llm_calls is not None and stats["llm_calls"] >= max_llm_calls) or not self._remote_ok(remote_allowed):
+                                        raise
                                     stats["llm_calls"] += 1
                                     extracted, invalid_count = _call_remote()
                             else:
@@ -1832,6 +1859,10 @@ class MemoryEngine:
         ):
             raise ValueError(
                 "SOURCE_CHANGED: legacy run lacks a fixed selection manifest; remote retry must start a new run"
+            )
+        if is_canvas:
+            self._resolve_canvas_manifest(
+                str(run["canvas_id"]), int(run["canvas_revision"]), str(run["output_node_id"])
             )
         if run["mode"] == "remote" and not self._remote_ok(remote_allowed):
             raise PermissionError("REMOTE_DISABLED: remote memory extraction is not allowed for this project or client")

@@ -4,7 +4,7 @@ Local-first 的 Agent 工作历史统一管理台，目标是把 Pi、Antigravit
 
 当前实现覆盖 [v0.2～v0.5 开发设计与验收计划](docs/development-v0.2-v0.5.md) 的主线能力：长会话分页、候选关联复核、记忆提取/裁决、交接画布、预算预览与快照版本，以及 19 个 stdio MCP 工具。真实模型质量和 20 个真实任务的产品验证仍需按该文档继续执行。
 
-下一阶段设计见[独立画布与大模型协同压缩开发方案](docs/canvas-and-compression.md)，涵盖任务可选的画布、记忆压缩、操作交接和无向量模型的用途标签检索。该方案尚未实现。
+[独立画布与大模型协同压缩开发方案](docs/canvas-and-compression.md)已部分落地。下一阶段见[手动压缩改进计划](docs/manual-compression-roadmap.md)，优先验证结论和证据，再完善长任务控制和独立副本检索。
 
 后续修复与验收见 [v0.5.1～v0.5.3 技术改进计划](docs/improvement-v0.5.1-v0.5.3.md)，优先处理远程授权、项目隔离、画布排除和交接证据。
 

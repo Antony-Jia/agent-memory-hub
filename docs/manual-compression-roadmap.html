@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>手动压缩路线图 · Agent Memory Hub</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f6f3;color:#21232a;font:15px/1.65 system-ui,"PingFang SC",sans-serif}main{max-width:1180px;padding:0 4%;margin:auto}header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:14px}header{height:78px;border-bottom:1px solid #dadcd9}header b{display:flex;align-items:center;gap:12px;letter-spacing:-.4px}svg{width:34px;height:34px}a{color:inherit;text-underline-offset:5px}small,footer,p{color:#626670}h1{font-size:clamp(32px,4vw,49px);line-height:1.2;letter-spacing:-1.8px;margin:12px 0}p{margin:6px 0}section{margin:36px 0 26px}em{font:600 12px ui-monospace,monospace;color:#6451b6;letter-spacing:1.8px}nav{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}button{font:inherit;cursor:pointer;text-align:left;color:inherit;background:white;border:1px solid #dedfdd;border-radius:18px;padding:21px;transition:.18s}button:hover{transform:translateY(-3px)}button[aria-pressed=true]{border-color:var(--c);box-shadow:inset 0 0 0 1px var(--c);background:var(--wash)}button strong{display:block;font-size:23px;letter-spacing:-.5px;margin:15px 0 3px}button span{font-size:14px;display:block;color:#505560}button b{font:700 14px monospace;color:var(--c)}button i{font:20px system-ui;color:var(--c)}button[aria-pressed=true] i{transform:rotate(90deg)}button .bar{height:4px;border-radius:3px;background:var(--c);margin:20px 0 12px}article{background:white;border:1px solid #dedfdd;border-radius:20px;margin:20px 0;padding:25px 28px;display:grid;grid-template-columns:1.55fr 1fr;gap:32px}h2{font-size:21px;margin:0 0 14px}h3{font-size:16px;margin:8px 0}ol{margin:0;list-style:none;padding:0;counter-reset:n}li{border-top:1px solid #ebebe9;padding:10px 0 10px 36px;position:relative;counter-increment:n}li:before{content:'0' counter(n);position:absolute;left:0;color:var(--c);font:600 13px monospace;top:16px}li p{font-size:14px;margin:2px 0}aside{background:var(--wash);border-radius:14px;padding:22px;align-self:stretch}aside em{color:var(--c)}aside p{font-size:14px;color:#444854}hr{border:0;border-top:1px solid #0002;margin:20px 0}footer{padding:4px 0 30px;font-size:13px;flex-wrap:wrap}footer b{color:#282a31}article[hidden]{display:none}
+@media(max-width:760px){header{height:64px;font-size:13px}section{margin:25px 0}nav,article{grid-template-columns:1fr;gap:10px}button{padding:14px 16px}button strong{font-size:18px;margin:0}button .row{float:right;margin-left:8px}button .bar,button small{display:none}article{padding:18px}h2{font-size:18px}}
+@media print{article[hidden]{display:grid}article{break-inside:avoid}header a{display:none}}
+</style>
+<main>
+<header><b><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" fill="#7058dd" rx="11"/><path d="M7 13l11-6 11 6-11 6zM7 18l11 6 11-6M7 23l11 6 11-6" stroke="white" stroke-width="1.8" fill="none"/></svg>Agent Memory Hub</b><a href="manual-compression-roadmap.md">开发文档 ↗</a></header>
+<section><em>PRODUCT ROADMAP　/　规划中 · 尚未排期</em>
+<h1>手动压缩路线图</h1><p>先核对结论，再掌控长任务，最后让保存下来的经验随时可用。</p></section>
+<nav aria-label="选择阶段"></nav>
+<div id="panels" aria-live="polite"></div>
+<footer><b>贯穿三个阶段</b><span>原始会话只读　·　副本独立存储　·　手动确认发送　·　不自动启动 Agent　·　无需向量服务</span></footer>
+</main>
+<script>
+const phases=[
+['#6948ca','#f1edff','结论可核对','这条记忆从哪里来，现在还有效吗？','来源清单 · 引用核验 · 质量评测','让每条重要结论都能回到原文',[
+['建立三类压缩样例','记忆、上下文、能力各 4 组，先记录现版表现。'],
+['保留稳定的来源编号','记录事件、片段范围和画布版本，沿用原有排除设置。'],
+['在结果旁核对证据','点击引用查看选段，区分事实、建议和用户改写。'],
+['编辑后重新复核','改动结论时清除对应确认状态，保留旧副本。']],
+'用户先选 A，后来改用 B','只有 B 被标记为当前决定。点击依据能找到改用 B 的原因，旧方案保留为历史。','12 组样例中，关键结论反转、虚构成功、隐私泄漏和误写源数据均为 0 次。'],
+['#007563','#e3f5ef','过程可控制','长对话压到一半失败了，怎么办？','精确选段 · 执行进度 · 失败重试','让用户掌控每一次模型请求',[
+['分会话选择范围','分页搜索历史，为每个会话指定起止位置和排列顺序。'],
+['发送前检查分段','展示脱敏原文、提示词、模型与预计请求数。'],
+['保留完整操作过程','尽量把工具调用、失败和重试放在同一段。'],
+['支持停止与恢复','显示当前段和整体归纳进度，重试时重新检查授权。']],
+'第 3 段失败了','复用前两段已完成的结果。若最终归纳失败，只重试归纳。材料改变后，先重新预览。','不重复提交已完成段。停止或撤权后无后续请求。默认不把输入全文和中间结果写入磁盘。'],
+['#a25413','#fff1df','经验可复用','上次解决类似问题的方法在哪里？','本地搜索 · 版本比较 · 独立导出','让独立副本成为可检索的经验库',[
+['管理副本版本','保留父副本、生成方式和模型信息，旧版记录仍可读取。'],
+['按用途和标签检索','组合项目、时间、正文与用途筛选，支持中文和英文工具名。'],
+['比较两个版本','突出新增约束、撤销决定和验证状态变化。'],
+['安全导出与备份','导出 Markdown，默认省略本地路径、内部编号和原文。']],
+'找回一次迁移故障的处理方法','按“迁移”和工具名找到两份副本，对比哪次修复已验证，再复制可复用步骤。','用 1000 条测试副本验证检索、分页、备份与恢复。删除副本后原始记录和 Agent 文件保持不变。']
+]
+const nav=document.querySelector('nav'),panels=document.querySelector('#panels')
+phases.forEach(([color,wash,name,q,summary,title,items,example,story,gate],i)=>{
+const style='--c:'+color+';--wash:'+wash
+const button=document.createElement('button'),panel=document.createElement('article')
+button.style.cssText=panel.style.cssText=style
+button.innerHTML='<span class="row"><b>P'+i+'</b><i aria-hidden="true">→</i></span><strong>'+name+'</strong><span>'+q+'</span><span class="bar"></span><small>'+summary+'</small>'
+panel.id='phase-'+i
+button.setAttribute('aria-controls',panel.id)
+button.onclick=()=>{history.replaceState(null,"","#"+panel.id);select()}
+panel.innerHTML='<div><h2>P'+i+'　'+title+'</h2><ol>'+items.map(([a,b])=>'<li><b>'+a+'</b><p>'+b+'</p></li>').join('')+'</ol></div><aside><em>场景示例</em><h3>'+example+'</h3><p>'+story+'</p><hr><em>建议验收标准</em><p>'+gate+'</p></aside>'
+nav.append(button);panels.append(panel)
+})
+function select(){const idx=[...panels.children].findIndex(p=>'#'+p.id===location.hash)
+Array.from(nav.children).forEach((b,i)=>{const on=i===Math.max(0,idx);b.setAttribute('aria-pressed',String(on));panels.children[i].hidden=!on})}
+window.onhashchange=select;select()
+</script></html>

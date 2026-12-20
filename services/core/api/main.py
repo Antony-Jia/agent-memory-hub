@@ -533,6 +533,7 @@ def create_app(
         task_id = store.create_task(
             Task(title=body.title, objective=body.objective, project_id=body.project_id, metadata=body.metadata)
         )
+        tags.index_object("task", task_id)
         return store.get_task(task_id) or {"id": task_id}
 
     @app.get("/api/v1/tasks/{task_id}", dependencies=[Depends(authenticate)])
@@ -544,14 +545,21 @@ def create_app(
 
     @app.patch("/api/v1/tasks/{task_id}", dependencies=[Depends(authenticate)])
     def update_task(task_id: str, body: UpdateTaskRequest) -> dict[str, Any]:
-        if not store.get_task(task_id):
+        before = store.get_task(task_id)
+        if not before:
             raise HTTPException(status_code=404, detail="task not found")
         try:
             fields = body.model_dump(exclude_unset=True)
             store.update_task_fields(task_id, **fields)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return store.get_task(task_id) or {}
+        updated = store.get_task(task_id) or {}
+        if ("title" in fields and fields["title"] != before.get("title")) or (
+            "objective" in fields and fields["objective"] != before.get("objective")
+        ):
+            tags.mark_stale_model_bindings("task", task_id, str(updated.get("updated_at") or updated.get("created_at") or "1"))
+        tags.index_object("task", task_id)
+        return updated
 
     @app.post("/api/v1/tasks/{task_id}/sessions", dependencies=[Depends(authenticate)])
     def link_session(task_id: str, body: LinkTaskSessionRequest) -> dict[str, str]:
@@ -568,6 +576,10 @@ def create_app(
         if not store.get_task(task_id):
             raise HTTPException(status_code=404, detail="target task not found")
         store.merge_tasks(task_id, body.source_task_ids)
+        for src_id in body.source_task_ids:
+            if src_id != task_id:
+                tags.cleanup_object_bindings("task", src_id)
+        tags.index_object("task", task_id)
         return store.get_task(task_id) or {"id": task_id}
 
     @app.post("/api/v1/tasks/{task_id}/split", dependencies=[Depends(authenticate)])
@@ -575,6 +587,7 @@ def create_app(
         if not store.get_task(task_id):
             raise HTTPException(status_code=404, detail="task not found")
         new_task_id = store.split_task(task_id, body.session_ids, body.new_title)
+        tags.index_object("task", new_task_id)
         return store.get_task(new_task_id) or {"id": new_task_id}
 
     @app.get("/api/v1/tasks/{task_id}/candidates", dependencies=[Depends(authenticate)])
@@ -827,6 +840,7 @@ def create_app(
             result["remote_allowed"] = remote_denial_for_scope(
                 store,
                 result.get("project_id"),
+                source_project_ids=result.get("source_project_ids") or (),
                 require_attributed_sources=True,
             ) is None
         else:
@@ -854,13 +868,25 @@ def create_app(
             if not existing:
                 raise KeyError("memory run not found")
             if existing.get("canvas_id"):
+                def _check_retry_remote() -> bool:
+                    try:
+                        resolved = canvases.resolve_output_sources(
+                            str(existing["canvas_id"]),
+                            int(existing["canvas_revision"]),
+                            str(existing["output_node_id"]),
+                        )
+                    except (KeyError, ValueError, CanvasError):
+                        return False
+                    return remote_denial_for_scope(
+                        store,
+                        resolved.get("project_id"),
+                        source_project_ids=resolved.get("source_project_ids") or (),
+                        require_attributed_sources=True,
+                    ) is None
+
                 return memories.retry_run(
                     run_id,
-                    remote_allowed=lambda: remote_denial_for_scope(
-                        store,
-                        existing.get("project_id"),
-                        require_attributed_sources=True,
-                    ) is None,
+                    remote_allowed=_check_retry_remote,
                 )
             task = store.get_task(existing["task_id"]) or {}
             return memories.retry_run(run_id, remote_allowed=lambda: remote_allowed(task))

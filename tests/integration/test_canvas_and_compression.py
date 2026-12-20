@@ -1072,3 +1072,165 @@ def test_manual_compression_multibatch_and_canvas(tmp_path, monkeypatch):
     assert engine.execute(Execution(**body.model_dump(), fingerprint=plan["fingerprint"]))["content"] == "已修复"
     assert "曾经失败" in llm.calls[-1]["user"] and "纠正成功" in llm.calls[-1]["user"]
     assert store.conn.total_changes == before
+
+
+def test_unattributed_source_blocked_on_project_canvas_and_association(tmp_path):
+    store, _src, p1, _p2, _s1, _s2, s_unattr = _seed_projects(tmp_path)
+    t1 = store.create_task(Task(title="项目任务", objective="目标", project_id=p1))
+
+    app = create_app(store, auth_enabled=False)
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/v1/canvases",
+        json={
+            "title": "未归属草稿",
+            "graph": {
+                "nodes": [
+                    {"id": "s1", "type": "session", "data": {"session_id": s_unattr, "mode": "snapshot"}},
+                    {"id": "out", "type": "context", "data": {"title": "输出"}},
+                ],
+                "edges": [{"id": "e1", "source": "s1", "target": "out", "type": "include"}],
+            },
+        },
+    )
+    assert created.status_code == 201
+    cid = created.json()["id"]
+
+    # Associating draft containing unattributed session with a project task must fail with INVALID_REFS_ON_ASSOCIATION
+    assoc_fail = client.patch(
+        f"/api/v1/canvases/{cid}/association",
+        json={"base_revision": 1, "task_id": t1},
+    )
+    assert assoc_fail.status_code == 409
+    assert assoc_fail.json()["detail"]["code"] == "INVALID_REFS_ON_ASSOCIATION"
+
+    # Removing invalid refs allows association cleanly
+    assoc_ok = client.patch(
+        f"/api/v1/canvases/{cid}/association",
+        json={"base_revision": 1, "task_id": t1, "remove_invalid_refs": True},
+    )
+    assert assoc_ok.status_code == 200
+    assert assoc_ok.json()["removed_node_ids"] == ["s1"]
+
+    # Directly saving an unattributed session onto a project canvas is rejected
+    rev = assoc_ok.json()["canvas"]["current_revision"]
+    save_fail = client.put(
+        f"/api/v1/canvases/{cid}",
+        json={
+            "base_revision": rev,
+            "nodes": [
+                {"id": "s1", "type": "session", "data": {"session_id": s_unattr, "mode": "snapshot"}},
+                {"id": "out", "type": "context", "data": {"title": "输出"}},
+            ],
+            "edges": [{"id": "e1", "source": "s1", "target": "out", "type": "include"}],
+        },
+    )
+    assert save_fail.status_code == 422
+
+
+def test_canvas_note_sanitized_in_memory_manifest_and_retry_conflict(tmp_path):
+    store, _src, p1, _p2, s1, _s2, _s_unattr = _seed_projects(tmp_path)
+    store.insert_events(s1, [
+        AgentEvent(
+            source="pi",
+            source_session_id="s1",
+            session_id=s1,
+            sequence_no=1,
+            type="user.message",
+            actor="human",
+            timestamp=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+            content_text="决定采用 SQLite 存储",
+        )
+    ])
+
+    app = create_app(store, auth_enabled=False)
+    client = TestClient(app)
+    secret = "sk-proj-1234567890abcdefghijklmnop"
+    created = client.post(
+        "/api/v1/canvases",
+        json={
+            "title": "含密钥备注画布",
+            "project_id": p1,
+            "graph": {
+                "nodes": [
+                    {"id": "s1", "type": "session", "data": {"session_id": s1, "mode": "snapshot"}},
+                    {"id": "n1", "type": "note", "data": {"text": f"必须保留配置，不要泄露 {secret}"}},
+                    {"id": "out", "type": "context", "data": {"title": "输出"}},
+                ],
+                "edges": [
+                    {"id": "e1", "source": "s1", "target": "out", "type": "include"},
+                    {"id": "e2", "source": "n1", "target": "out", "type": "include"},
+                ],
+            },
+        },
+    )
+    assert created.status_code == 201
+    cid = created.json()["id"]
+
+    est = client.post(
+        "/api/v1/memory-runs/estimate",
+        json={"canvas_id": cid, "canvas_revision": 1, "output_node_id": "out", "mode": "local"},
+    )
+    assert est.status_code == 200
+    assert secret not in str(est.json())
+
+    run = client.post(
+        "/api/v1/memory-runs",
+        json={"canvas_id": cid, "canvas_revision": 1, "output_node_id": "out", "mode": "local", "persist": True},
+    )
+    assert run.status_code in (200, 202)
+    run_id = run.json()["id"]
+
+    saved = client.put(
+        f"/api/v1/canvases/{cid}",
+        json={
+            "base_revision": 1,
+            "title": "修订后画布",
+            "nodes": created.json()["graph"]["nodes"],
+            "edges": created.json()["graph"]["edges"],
+        },
+    )
+    assert saved.status_code == 200
+
+    retry = client.post(f"/api/v1/memory-runs/{run_id}/retry")
+    assert retry.status_code == 409
+    assert "REVISION_CONFLICT" in str(retry.json())
+
+
+def test_tag_lifecycle_hooks_on_task_and_memory_updates(tmp_path):
+    store = SQLiteStore(tmp_path / "amh.db")
+    p1 = store.upsert_project("/tmp/proj-tag-life", "proj-tag-life")
+    app = create_app(store, auth_enabled=False)
+    client = TestClient(app)
+
+    t1 = client.post("/api/v1/tasks", json={"title": "数据库迁移排查", "objective": "修复外键错误", "project_id": p1}).json()
+    t2 = client.post("/api/v1/tasks", json={"title": "临时子任务", "objective": "合并后清理", "project_id": p1}).json()
+
+    found = client.get("/api/v1/search/objects", params={"q": "外键错误", "project_id": p1}).json()
+    assert any(item["object_id"] == t1["id"] for item in found["items"])
+
+    tag = client.post("/api/v1/tags", json={"dimension": "purpose", "display_name": "排查故障", "scope": "project", "scope_id": p1}).json()
+    with store._lock, store._write_tx():
+        store.conn.execute(
+            """INSERT INTO tag_bindings(id,object_type,object_id,object_version,tag_id,source,status,created_at,updated_at)
+               VALUES ('tb-model-1','task',?,'v0',?,'model','confirmed','2026-01-01','2026-01-01')""",
+            (t1["id"], tag["id"]),
+        )
+        store.conn.execute(
+            """INSERT INTO tag_bindings(id,object_type,object_id,object_version,tag_id,source,status,created_at,updated_at)
+               VALUES ('tb-merge-src','task',?,'v0',?,'manual','confirmed','2026-01-01','2026-01-01')""",
+            (t2["id"], tag["id"]),
+        )
+
+    upd = client.patch(f"/api/v1/tasks/{t1['id']}", json={"title": "全新标题：权限改造"})
+    assert upd.status_code == 200
+    with store._lock:
+        b_row = store.conn.execute("SELECT status FROM tag_bindings WHERE id='tb-model-1'").fetchone()
+    assert b_row["status"] == "needs_review"
+
+    merged = client.post(f"/api/v1/tasks/{t1['id']}/merge", json={"source_task_ids": [t2["id"]]})
+    assert merged.status_code == 200
+    with store._lock:
+        gone = store.conn.execute("SELECT * FROM tag_bindings WHERE object_id=?", (t2["id"],)).fetchall()
+    assert gone == []

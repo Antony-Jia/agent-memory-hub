@@ -543,7 +543,7 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
     setSaveState((state) => (state === 'conflict' ? state : 'dirty'))
     window.clearTimeout(saveTimerRef.current)
     saveTimerRef.current = window.setTimeout(() => {
-      if (!isDraggingRef.current) void save().catch(() => {})
+      if (!isDraggingRef.current) void saveFnRef.current?.().catch(() => {})
     }, 900)
     return () => window.clearTimeout(saveTimerRef.current)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1515,7 +1515,7 @@ function CanvasInner({ onRegisterGuard, onSaveStateChange }: CanvasProps) {
                       <select value={activeTaskId} onChange={(e) => void associateWithTask(e.target.value)}>
                         <option value="">未关联（独立画布）</option>
                         {tasks
-                          .filter((t) => !activeProjectId || !t.project_id || t.project_id === activeProjectId)
+                          .filter((t) => !activeProjectId || t.project_id === activeProjectId)
                           .map((t) => (
                             <option key={t.id} value={t.id}>{t.title}</option>
                           ))}
